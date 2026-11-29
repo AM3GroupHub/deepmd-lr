@@ -38,7 +38,7 @@ features, as it does with DPA4C, and the same backbone pass serves both heads.
 | Short contacts: `bridging_method` with a shield on the charges | yes, [below](#short-contacts) |
 | The `zbl` block | refused: DPA4C only |
 | Compression | not available: DeePMD-kit has no compressed DPA4 |
-| A shared backbone across heads (`shared_dict`, `charge_same_as`) | not available: DeePMD-kit's DPA4 does not share parameters yet |
+| A shared backbone across heads (`shared_dict`, `charge_same_as`) | yes, at `shared_level: 0`: DeePMD-kit's DPA4 does not share parameters yet, so the plugin ties the weights ([multi-head](multi-head.md)) |
 | Export of a long-range model | refused, as with DPA4C |
 
 ## Short contacts

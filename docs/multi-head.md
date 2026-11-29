@@ -31,6 +31,12 @@ to match exactly (`rcut`, `channels`, `lmax`, `n_radial`, `radial_modes`,
 once in `shared_dict`; a copy with one typo is `ValueError: DPA4C parameter
 sharing requires identical structural parameters`.
 
+DPA4 shares the same way, `shared_level: 0` with the descriptor written once
+in `shared_dict`. DeePMD-kit 3.2.0 does not share a DPA4 between branches
+itself, so the plugin ties the weights: every branch trains one set, and
+`charge_same_as` works on it as on DPA4C. DPA4 reads no statistics of the
+data, so the preconditioner caveat below does not apply to it.
+
 ### Set `gradient_max_norm`
 
 **Not optional with heterogeneous branches.** DPA4C's `compute_input_stats`

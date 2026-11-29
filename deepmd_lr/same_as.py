@@ -501,7 +501,7 @@ def _alias_groups(wrapper: Any) -> None:
 
 
 def install() -> None:
-    """Wrap the four upstream symbols. Idempotent."""
+    """Wrap the five upstream symbols. Idempotent."""
     from deepmd.pt_expt.train import training as _training
     from deepmd.pt_expt.train import wrapper as _wrapper
     from deepmd.pt_expt.utils import multi_task as _multi_task
@@ -509,6 +509,7 @@ def install() -> None:
     if getattr(_multi_task.preprocess_shared_params, "_deepmd_lr_patched", False):
         return
     _wrap_preprocess(_multi_task)
+    _wrap_share_descriptor(_wrapper)
     _wrap_share_params(_wrapper.ModelWrapper)
     _wrap_stat_input(_training)
     _wrap_trainer_init(_training.Trainer)
@@ -526,6 +527,68 @@ def _wrap_preprocess(module: Any) -> None:
     preprocess_shared_params._deepmd_lr_patched = True
     preprocess_shared_params.__doc__ = original.__doc__
     module.preprocess_shared_params = preprocess_shared_params
+
+
+#: Descriptors DeePMD-kit does not share between branches yet, and that carry
+#: no data statistics to merge: tying their weights is the whole of it.
+_TIED_HERE = ("DescrptDPA4",)
+
+
+def tie_descriptor(link: Any, base: Any, shared_level: int) -> None:
+    """Make ``link`` train ``base``'s weights: every submodule that holds
+    parameters, and the descriptor's own, become ``base``'s objects.
+
+    What DeePMD-kit's ``share_params`` does for the descriptors it covers, at
+    level 0, for one that refuses (DPA4). The two keep their own
+    parameter-free parts, the pair-exclusion mask among them, which the
+    identical configuration makes equal. DPA4 normalises inside the network
+    and reads no statistics of the data, so there is nothing to merge.
+    """
+    name = type(link).__name__
+    if type(base) is not type(link):
+        raise ValueError(
+            f"a shared descriptor is one class, got {name} and {type(base).__name__}"
+        )
+    if shared_level != 0:
+        raise NotImplementedError(
+            f"{name} shares all of its parameters or none: `shared_level` "
+            f"must be 0, got {shared_level}"
+        )
+    if link is base:
+        return
+    if link.serialize()["config"] != base.serialize()["config"]:
+        raise ValueError(
+            f"sharing a {name} needs identical settings on both branches; "
+            "write the descriptor once in `shared_dict`"
+        )
+    for child, module in base.named_children():
+        if next(module.parameters(), None) is not None:
+            setattr(link, child, module)
+    for own, parameter in base._parameters.items():
+        link._parameters[own] = parameter
+
+
+def _wrap_share_descriptor(module: Any) -> None:
+    """Share a DPA4 between branches, which DeePMD-kit refuses to for now;
+    its own sharing comes first, and takes over once it exists."""
+    original = module._share_descriptor
+
+    def _share_descriptor(
+        link_model: Any, link_type: str, link_class: Any, base_class: Any,
+        shared_level: int, model_prob: float, *, resume: bool,
+    ) -> None:  # fmt: skip
+        try:
+            original(
+                link_model, link_type, link_class, base_class,
+                shared_level, model_prob, resume=resume,
+            )  # fmt: skip
+        except NotImplementedError:
+            if type(link_class).__name__ not in _TIED_HERE:
+                raise
+            tie_descriptor(link_class, base_class, shared_level)
+
+    _share_descriptor.__doc__ = original.__doc__
+    module._share_descriptor = _share_descriptor
 
 
 def _wrap_share_params(wrapper_cls: Any) -> None:
