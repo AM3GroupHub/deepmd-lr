@@ -992,10 +992,12 @@ class TestSharedBackbone:
             tie_descriptor(other, one, 1)
 
 
-def test_two_theories_on_one_dpa4_train_through_the_cli(tmp_path):
+@pytest.mark.parametrize("moments", [False, True])
+def test_two_theories_on_one_dpa4_train_through_the_cli(tmp_path, moments):
     """``dp train`` with two theories on one DPA4 and one charge head
-    (``shared_dict`` and ``charge_same_as``), a restart, and both heads read
-    back with the same backbone and the same charges."""
+    (``shared_dict`` and ``charge_same_as``), with and without a multipole
+    head beside it, a restart, and both heads read back with the same
+    backbone, the same charges and the same moments."""
     from deepmd_lr.ase import load_model
 
     data = write_dataset(tmp_path)
@@ -1003,6 +1005,7 @@ def test_two_theories_on_one_dpa4_train_through_the_cli(tmp_path):
     del descriptor["use_amp"]
 
     def branch(seed: int, **extra) -> dict:
+        head = {"multipole_net": {"neuron": [16, 16], "seed": 4, "lmax": 2}}
         return {
             "type": "dp_lr",
             "type_map": "tm",
@@ -1011,6 +1014,7 @@ def test_two_theories_on_one_dpa4_train_through_the_cli(tmp_path):
             "long_range": {
                 "charge_net": {"neuron": [16, 16], "seed": 2},
                 "reciprocal": {"alpha": 0.4, "mesh_dimensions": [12, 12, 12]},
+                **(head if moments else {}),
             },
             **extra,
         }
@@ -1052,6 +1056,11 @@ def test_two_theories_on_one_dpa4_train_through_the_cli(tmp_path):
         out[head] = model(coord.cpu(), atype.cpu(), box=cell)
     # One backbone and one charge head; the energy heads are each theory's.
     torch.testing.assert_close(out["dft"]["charge"], out["mace"]["charge"])
+    assert ("dipole" in out["dft"]) == moments
+    if moments:
+        assert float(out["dft"]["quadrupole"].abs().max()) > 0
+        for key in ("dipole", "quadrupole"):
+            torch.testing.assert_close(out["dft"][key], out["mace"][key])
     assert not torch.equal(out["dft"]["energy"], out["mace"]["energy"])
     cfg["training"]["numb_steps"] = 6
     inp.write_text(json.dumps(cfg))

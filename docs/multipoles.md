@@ -143,7 +143,11 @@ both envelopes.
   turning the atoms at fixed moments and turning the moments are not
   separately symmetries, and the two contributions are combined before it is
   reported.
-- Not yet: `charge_same_as` links.
+- In a multi-head training the multipole head goes with the charge head:
+  a [`same_as`](same-as.md) link uses its base's, and
+  [`charge_same_as`](multi-head.md#one-charge-head-under-two-theories-charge_same_as)
+  shares it between theories, which must write the same `multipole_net` block
+  or none.
 
 ## DPA4C
 

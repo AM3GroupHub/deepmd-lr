@@ -370,3 +370,17 @@ class TestSetLongRange:
         swapped = load_model(str(path), device="cpu", long_range=SLAB_RECIPROCAL)
         assert swapped.long_range_energy.slab_correction is True
         assert swapped.long_range_energy.pbc == (True, True, False)
+
+
+def test_a_link_uses_its_bases_multipole_head():
+    """A ``same_as`` link is its base model: the multipole head too, not a
+    copy seeded alike that would train apart."""
+    cfg = pseudo_head_config()
+    cfg["model_dict"]["bulk"]["long_range"]["multipole_net"] = {
+        "neuron": [16, 16],
+        "precision": "float64",
+        "seed": 5,
+    }
+    models = build_group(cfg)
+    assert models["bulk"].multipole_fitting is not None
+    assert models["slab"].multipole_fitting is models["bulk"].multipole_fitting

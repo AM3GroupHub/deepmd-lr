@@ -42,7 +42,7 @@ The first runs 25 ps without wrapping and checks forces every 500 steps
 | [multipole_model](../tests/test_multipole_model.py) | DPA4/DPA4C rotation covariance, forces, virial and Born tensors; partitions, ASE, short-contact envelopes, serialization and SR → LR → FT training |
 | [moment_table](../tests/test_moment_table.py) | tabulated and Triton moments against the descriptor, including gradients and exclusions; cache invalidation and device-read avoidance; compressed/uncompressed agreement, serial and partitioned |
 | [dpa4](../tests/test_dpa4.py) | the model on DPA4: building and serialization, the reach of the message passing, finite-difference forces and virial, a training step, the frame condition, the one-device evaluator, DeePMD-kit's ZBL bridging with the charge shield, partitions with a halo as deep as the reach, the Born tensor against finite differences over the edge vectors and across partitions, two theories on one backbone and one charge head (in memory and through `dp train`), and the refusals (one-hop partitions, compression) |
-| [multi_task](../tests/test_multi_task.py), [same_as](../tests/test_same_as.py), [charge_same_as](../tests/test_charge_same_as.py) | branch expansion and parameter sharing |
+| [multi_task](../tests/test_multi_task.py), [same_as](../tests/test_same_as.py), [charge_same_as](../tests/test_charge_same_as.py) | branch expansion and parameter sharing, the multipole head included |
 
 ## Inference and MD coverage
 

@@ -28,7 +28,8 @@ The invariant
     A ``same_as`` branch is the base branch's config **verbatim** except
     ``long_range.reciprocal``, and at runtime it *is* the base model with a
     different ``long_range_energy`` bolted on. There is exactly **one**
-    ``atomic_model`` and **one** ``charge_fitting`` per group.
+    ``atomic_model``, **one** ``charge_fitting`` and, with a multipole head,
+    **one** ``multipole_fitting`` per group.
 
 Everything here follows from that. Note in particular what it makes free:
 because there is literally one ``atomic_model`` object, the per-type energy
@@ -89,9 +90,9 @@ CHARGE_SAME_AS_KEY = "charge_same_as"
 #: is refused rather than silently ignored.
 _BRANCH_ALLOWED = frozenset({SAME_AS_KEY, "long_range", "model_branch_alias", "info"})
 
-#: What such a branch may write inside ``long_range``. `charge_net` is
-#: excluded deliberately: it is a parameter-bearing module and must be the
-#: same object across the group.
+#: What such a branch may write inside ``long_range``. `charge_net` and
+#: `multipole_net` are excluded deliberately: they are parameter-bearing
+#: modules and must be the same objects across the group.
 _LONG_RANGE_ALLOWED = frozenset({"reciprocal", "pme"})
 
 
@@ -141,6 +142,16 @@ def _normalized_charge_net(block: dict[str, Any]) -> dict[str, Any]:
     return schema.normalize_value(copy.deepcopy(block), trim_pattern="_*")
 
 
+def _normalized_multipole_net(block: dict[str, Any] | None) -> dict | None:
+    """A ``multipole_net`` block as the model is built from it, or None
+    without one: the charge head's keys and ``lmax``."""
+    if block is None:
+        return None
+    block = copy.deepcopy(block)
+    lmax = int(block.pop("lmax", 1))
+    return {"lmax": lmax, **_normalized_charge_net(block)}
+
+
 def _validated_charge_owner(
     model_dict: dict[str, Any], key: str, owner: str, branch: dict[str, Any]
 ) -> None:
@@ -172,13 +183,6 @@ def _validated_charge_owner(
                 f"branch {name!r}: `{CHARGE_SAME_AS_KEY}` needs a `dp_lr` branch "
                 "with a `long_range.charge_net` block on both sides."
             )
-    for name, block in ((owner, base), (key, branch)):
-        if block["long_range"].get("multipole_net") is not None:
-            raise NotImplementedError(
-                f"branch {name!r}: `{CHARGE_SAME_AS_KEY}` shares the charge "
-                "head, and a `long_range.multipole_net` beside it is not "
-                "shared yet"
-            )
     own = _normalized_charge_net(branch["long_range"]["charge_net"])
     theirs = _normalized_charge_net(base["long_range"]["charge_net"])
     if own != theirs:
@@ -189,6 +193,29 @@ def _validated_charge_owner(
             f"branch {key!r}: its `charge_net` block differs from {owner!r}'s "
             f"in {differing}. One charge head has one configuration; write it "
             "identically on both branches."
+        )
+    from deepmd_lr.model.lr_model import MULTIPOLE_KEY
+
+    # The dipoles and quadrupoles are the same electrostatics as the charges:
+    # the multipole head is shared with them, or neither branch has one.
+    own = _normalized_multipole_net(branch["long_range"].get(MULTIPOLE_KEY))
+    theirs = _normalized_multipole_net(base["long_range"].get(MULTIPOLE_KEY))
+    if (own is None) != (theirs is None):
+        without = key if own is None else owner
+        raise ValueError(
+            f"branch {without!r} has no `{MULTIPOLE_KEY}` and the other side "
+            f"of its `{CHARGE_SAME_AS_KEY}` has one. The atomic moments are "
+            "part of the shared electrostatics; write the block on both "
+            "branches, or on neither."
+        )
+    if own != theirs:
+        differing = sorted(
+            k for k in set(own) | set(theirs) if own.get(k) != theirs.get(k)
+        )
+        raise ValueError(
+            f"branch {key!r}: its `{MULTIPOLE_KEY}` block differs from "
+            f"{owner!r}'s in {differing}. One multipole head has one "
+            "configuration; write it identically on both branches."
         )
     if _alpha(base["long_range"]) != _alpha(branch["long_range"]):
         raise ValueError(
@@ -487,6 +514,7 @@ def _alias_groups(wrapper: Any) -> None:
             link = wrapper.model[key]
             link.atomic_model = base.atomic_model
             link.charge_fitting = base.charge_fitting
+            link.multipole_fitting = base.multipole_fitting
             # A plain bool: assigning a Module here would register a submodule
             # and recurse into the state dict.
             link._same_as_link = True
@@ -495,9 +523,11 @@ def _alias_groups(wrapper: Any) -> None:
     # charge head is pointed again at the owner's.
     for owner, members in charge_groups(model_dict).items():
         head = wrapper.model[owner].charge_fitting
+        moments = wrapper.model[owner].multipole_fitting
         for key in members[1:]:
             _require_shared_descriptor(wrapper, owner, key)
             wrapper.model[key].charge_fitting = head
+            wrapper.model[key].multipole_fitting = moments
 
 
 def install() -> None:
