@@ -26,7 +26,8 @@ from deepmd_lr.kernels import moments as kernel
 
 from .test_dpa4 import evaluate, roughened
 from .test_joint_model import DESCRIPTOR, frame
-from .test_multipole_model import TestBornTensor, config
+from .test_multipole_model import TestBornTensor as _BornTensor
+from .test_multipole_model import config
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the model runs on GPU"
@@ -38,8 +39,11 @@ needs_triton = pytest.mark.skipif(not kernel.available(), reason="needs Triton")
 CONDITION = (0.0, 1.0)
 
 
-def build(lmax: int = 2, precision: str = "float64", **descriptor):
+def build(
+    lmax: int = 2, precision: str = "float64", *, type_map=("O", "H"), **descriptor
+):
     cfg = config(lmax)
+    cfg["type_map"] = list(type_map)
     cfg["descriptor"] = {
         **copy.deepcopy(DESCRIPTOR),
         "precision": precision,
@@ -75,8 +79,9 @@ def weights(like: torch.Tensor) -> torch.Tensor:
 
 class TestTable:
     @pytest.mark.parametrize("lmax", [1, 2])
-    def test_it_gives_the_descriptors_moments(self, lmax):
-        model = build(lmax)
+    @pytest.mark.parametrize("exclude_types", [[], [[0, 1]]])
+    def test_it_gives_the_descriptors_moments(self, lmax, exclude_types):
+        model = build(lmax, exclude_types=exclude_types)
         descriptor = model.atomic_model.descriptor
         graph, atype, reference = captured(model, frame(n_mol=16, box=14.0))
         table = MomentTable(descriptor, lmax)
@@ -150,6 +155,82 @@ class TestTable:
         again = table(graph, atype, CONDITION)
         torch.testing.assert_close(again, neutral, atol=1e-12, rtol=0)
 
+    def test_mutating_the_condition_rebuilds_it(self):
+        model = build()
+        graph, atype, _ = captured(model, frame())
+        descriptor = model.atomic_model.descriptor
+        table = MomentTable(descriptor, 2)
+        condition = list(CONDITION)
+        neutral = table(graph, atype, condition)
+        condition[:] = [1.0, 2.0]
+        charged = table(graph, atype, condition)
+        expected = MomentTable(descriptor, 2)(graph, atype, condition)
+        assert float((expected - neutral).abs().max()) > 1e-6
+        torch.testing.assert_close(charged, expected, atol=1e-12, rtol=0)
+
+    def test_unchanged_types_need_no_device_read(self, monkeypatch):
+        model = build(type_map=("O", "H", "C"))
+        table = MomentTable(model.atomic_model.descriptor, 2)
+        atype = frame()[1]
+        table.ensure(atype.reshape(-1), CONDITION)
+
+        def no_download(*args, **kwargs):
+            raise AssertionError("unchanged types must not be downloaded again")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "tolist", no_download)
+            # Partitions make a fresh view of the same type buffer each step.
+            table.ensure(atype.reshape(-1), CONDITION)
+
+        # In-place changes and views of different rows must still grow the table.
+        atype[0, 0] = 2
+        table.ensure(atype.reshape(-1), CONDITION)
+        assert table._known == {0, 1, 2}
+        subset = MomentTable(model.atomic_model.descriptor, 2)
+        subset.ensure(atype[0, :1], CONDITION)
+        subset.ensure(atype[0, 1:], CONDITION)
+        assert subset._known == {0, 1, 2}
+
+    def test_unconditioned_descriptor(self):
+        model = build(add_chg_spin_ebd=False, default_chg_spin=None)
+        graph, atype, reference = captured(model, frame())
+        descriptor = model.atomic_model.descriptor
+        moments = MomentTable(descriptor, 2)(graph, atype)
+        start = descriptor.degree_offsets[1]
+        torch.testing.assert_close(
+            moments[:, start:], reference[:, start:], atol=1e-8, rtol=0
+        )
+
+    @pytest.mark.parametrize("source", ["numpy", "inference"])
+    def test_types_without_mutation_tracking_are_rechecked(self, source):
+        descriptor = build(type_map=("O", "H", "C")).atomic_model.descriptor
+        if source == "numpy":
+            descriptor.cpu()
+            array = np.array([0, 1], dtype=np.int64)
+            atype = torch.from_numpy(array)
+        else:
+            with torch.inference_mode():
+                atype = torch.tensor([0, 1], device=DEVICE)
+        table = MomentTable(descriptor, 2)
+        table.ensure(atype, CONDITION)
+        if source == "numpy":
+            array[0] = 2
+        else:
+            with torch.inference_mode():
+                atype[0] = 2
+        table.ensure(atype, CONDITION)
+        assert table._known == {0, 1, 2}
+
+    def test_source_types_only_supply_the_cache_key(self):
+        descriptor = build().atomic_model.descriptor
+        table = MomentTable(descriptor, 2)
+        # DeePMD moves types to the descriptor device and clamps padding to 0.
+        source = torch.tensor([-1, 1])
+        actual = source.to(DEVICE).clamp(min=0)
+        table.ensure(actual, CONDITION, type_source=source)
+        assert table.table.device == actual.device
+        assert table._known == {0, 1}
+
 
 @needs_triton
 class TestKernel:
@@ -199,6 +280,37 @@ class TestKernel:
 
 @needs_operator
 class TestCompressedModel:
+    def test_partial_type_map_does_not_download_each_step(self):
+        from deepmd_lr.lr.multipole import MultipoleLongRangeEnergy
+        from deepmd_lr.nvalchemi import DistributedEvaluator
+
+        from .test_sync import count_syncs
+
+        model = build(2, "float32", type_map=("O", "H", "C"))
+        model.long_range_energy = MultipoleLongRangeEnergy(mesh_dimensions=[24] * 3)
+        coord, atype, cell = frame(n_mol=16, box=14.0)
+        evaluator = DistributedEvaluator(
+            model, atype[0].cpu().numpy(), cell[0].cpu().numpy(),
+            devices=[DEVICE], compress=True, memory_headroom=None,
+        )  # fmt: skip
+        counts = count_syncs(evaluator, coord[0])
+        assert "aten::nonzero" not in counts, counts
+        assert counts.get("dtoh", 0) <= 2, counts  # PME and the result word only
+
+    def test_loading_weights_rebuilds_moments(self):
+        model = build(2, "float32")
+        other = roughened(build(2, "float32"))
+        model.enable_compression()
+        other.enable_compression()
+        system = frame()
+        evaluate(model, *system)  # Populate the old weights' derived table.
+        # Loading through a parent module must invalidate it too.
+        parent = torch.nn.ModuleDict({"model": model})
+        parent.load_state_dict(torch.nn.ModuleDict({"model": other}).state_dict())
+        actual, expected = evaluate(model, *system), evaluate(other, *system)
+        for key in ("energy", "force", "virial", "dipole", "quadrupole"):
+            torch.testing.assert_close(actual[key], expected[key], atol=1e-7, rtol=0)
+
     @pytest.mark.parametrize("triton", ["1", "0"])
     @pytest.mark.parametrize("lmax", [1, 2])
     def test_it_is_the_uncompressed_model(self, lmax, triton, monkeypatch):
@@ -206,7 +318,7 @@ class TestCompressedModel:
         model = build(lmax, "float32")
         system = frame(n_mol=16, box=14.0)
         before = evaluate(model, *system)
-        born = TestBornTensor.born(model, *system)
+        born = _BornTensor.born(model, *system)
         model.enable_compression()
         after = evaluate(model, *system)
         assert model._moment_table is not None
@@ -221,7 +333,7 @@ class TestCompressedModel:
         )
         torch.testing.assert_close(after["force"], before["force"], atol=1e-4, rtol=0)
         torch.testing.assert_close(
-            TestBornTensor.born(model, *system), born, atol=1e-4, rtol=0
+            _BornTensor.born(model, *system), born, atol=1e-4, rtol=0
         )
 
     def test_partitions_are_the_serial_model(self):
@@ -232,7 +344,7 @@ class TestCompressedModel:
         system = frame(n_mol=16, box=14.0)
         coord, atype, cell = (t[0].cpu().numpy() for t in system)
         serial = evaluate(model, *system)
-        born = TestBornTensor.born(model, *system).cpu().numpy()
+        born = _BornTensor.born(model, *system).cpu().numpy()
         for n in (1, 2, 4):
             out = to_numpy(
                 evaluate_partitioned(

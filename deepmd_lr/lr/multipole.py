@@ -23,29 +23,12 @@ of a charged cell, :math:`E_\text{background} = k_e\,\pi Q_\text{tot}^2 /
 second moment, its energy in a potential :math:`\tfrac12 Q:\nabla\nabla\phi`.
 With no dipole and no quadrupole this is the charge term, number for number.
 
-Two ways to the sum, as for charges. ``method: "ewald"`` runs over explicit
-k-vectors, exact to its cutoff, at the cost of atoms times k-vectors.
-``method: "pme"`` is nvalchemiops' multipole PME on a mesh. That routine
-builds its own k-grid with the cell's inverse transposed the wrong way round
-(0.5.0), which a symmetric cell does not notice and a tilted one pays 3e-3 eV
-for on 12 atoms, at any mesh; the grid handed in is therefore the charge
-term's own, after which it agrees with the explicit sum to 1e-9 eV for
-charges on a 64^3 mesh.
-
-A dipole is spread on the mesh with the derivative of the spline and a
-quadrupole with its second derivative, each an order less smooth, so the
-moments need a finer mesh than the charges for the same error: measured at
-alpha 0.4 and spline order 6, a spacing of ``1/(2 alpha)`` leaves 4e-3 eV/A in
-the dipoles' forces and ``1/(4 alpha)`` leaves 5e-5. The mesh a system gets
-follows the second (:func:`multipole_mesh`).
-
-A slab (one open axis) takes the Yeh-Berkowitz correction on top of the 3D
-sum, as the charge term does. nvalchemiops' knows of charges only, so it is
-written here (:func:`slab_multipole_correction`): what the correction needs of
-the cell's content is its first and second moment along the slab normal, and
-an atom's dipole and quadrupole add to those. A system with no periodic axis
-is summed pair by pair (:class:`IsolatedMultipoleEnergy`,
-:mod:`deepmd_lr.lr.multipole_pairs`).
+``ewald`` sums explicit k-vectors; ``pme`` uses nvalchemiops' multipole mesh
+sum with a finer mesh (:func:`multipole_mesh`). We supply the charge term's
+k-grid to correct nvalchemiops 0.5.0's inverse-cell transpose in tilted cells.
+Slabs add :func:`slab_multipole_correction`; isolated systems use the pair
+sum in :mod:`deepmd_lr.lr.multipole_pairs`. See ``docs/multipoles.md`` for
+mesh convergence measurements and configuration.
 """
 
 import math
@@ -112,12 +95,13 @@ def isolated_multipole_term_for(term: torch.nn.Module) -> torch.nn.Module:
     """How a frame with no cell is summed at ``term``'s alpha, whatever method
     the periodic frames use: with dipoles and quadrupoles if ``term`` takes
     them, else :func:`~deepmd_lr.lr.term.isolated_term_for`."""
-    if isinstance(term, IsolatedMultipoleEnergy):
-        return term
-    isolated = isolated_term_for(term)
     if isinstance(term, MultipoleLongRangeEnergy):
-        return IsolatedMultipoleEnergy(**isolated.serialize())
-    return isolated
+        return IsolatedMultipoleEnergy(
+            alpha=term.alpha,
+            isolated_kernel=term.isolated_kernel,
+            max_isolated_atoms=term.max_isolated_atoms,
+        )
+    return isolated_term_for(term)
 
 
 def _checked_moments(
@@ -194,9 +178,10 @@ def slab_multipole_correction(
     coord = coord.to(torch.float64)
     q = charge.to(torch.float64)
     normal = torch.linalg.cross(cell[:, (k + 1) % 3], cell[:, (k + 2) % 3])
+    # The scalar triple product reuses the slab normal, without an LU solve.
+    volume = (cell[:, k] * normal).sum(-1, keepdim=True).abs()
     normal = normal / torch.linalg.norm(normal, dim=-1, keepdim=True)
     height = (cell[:, k] * normal).sum(-1, keepdim=True)
-    volume = torch.abs(torch.linalg.det(cell))[:, None]
     z = (coord * normal[:, None, :]).sum(-1)
     first = q * z
     second = q * z * z

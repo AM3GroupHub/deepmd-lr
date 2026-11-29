@@ -15,7 +15,7 @@ each other and with the charges in the long-range energy.
 }
 ```
 
-Without the block the model is exactly what it was.
+Omit `multipole_net` to keep the charge-only model.
 
 ## The head
 
@@ -44,8 +44,9 @@ construction.
   [DPA4C](#dpa4c) below for the compressed model.
 - With the default `so3_readout: "none"`, the last block's `l > 0` output
   does not reach the energy head: only this head trains it.
-- The short-contact envelope (the charge shield) and `exclude_types` weigh
-  the moments as they weigh the charges.
+- The charge head's `exclude_types` and the short-contact envelope also
+  mask the moments. `multipole_net.exclude_types` can exclude further types
+  from the moments alone.
 
 ## The energy
 
@@ -118,20 +119,26 @@ to the [Born tensor](born-charges.md):
 Z_i  +=  sum_j d mu_j / d r_i
 ```
 
-Three more backward passes; no position stands in it, so it is exact at any
-depth of message passing and in a periodic cell, and it sums to zero over
-the atoms (the acoustic sum rule stays the total charge). **Quadrupoles add
-nothing to `Z`**: a uniform field couples to the dipole moment alone. They
-act through the energy and the forces. The Born loss (`pref_bec`) and the
-field force work unchanged.
+This costs three more backward passes and works at any depth of message
+passing, including periodic cells. The added response sums to zero over
+the atoms, preserving the acoustic sum rule. **Quadrupoles add nothing to
+`Z`**: a uniform field couples to the dipole moment alone. They act through
+the energy and forces.
+
+The Born loss (`pref_bec`) and field forces include this response, including
+with `charge_shield`. Born/field inference with multipoles and a `zbl` block
+is currently refused: ZBL's contact-list path does not yet include the
+dipoles' envelope derivative. Energies and forces without a field support
+both envelopes.
 
 ## Training and MD
 
 - The SR → LR → FT curriculum works as before: the graft starts the multipole
   head small, like the charge head, and `train_charge_head_only` leaves both
   heads trainable.
-- Partitions, the merged backward and the MD evaluator carry the moments:
-  nine numbers per atom cross a partition where one did.
+- Partitions and the merged backward carry three dipole components and,
+  with `lmax: 2`, nine Cartesian quadrupole components beside each charge.
+  DPA4 partitions require `n_blocks: 1`; deeper models run on one GPU.
 - The virial of a model with tensor moments is symmetric, as it must be:
   turning the atoms at fixed moments and turning the moments are not
   separately symmetries, and the two contributions are combined before it is
@@ -156,7 +163,8 @@ head needs beside the kernel, from a table
   harmonics and one sum per atom: no network on the edge list.
 - The table is built at the first evaluation for the types present, grows
   when a new type appears, and follows the frame condition the compression
-  folded in. It is not stored: it is a function of the weights.
+  folded in. It is derived from the weights, rebuilt after loading a model
+  state or recompressing, and omitted from checkpoints.
 - Forces are the exact gradient of the tabulated energy. Against the
   uncompressed model the moments agree to 2e-7 and the forces to the
   compressed kernel's own 1e-5 eV/Å.

@@ -1,34 +1,20 @@
 # SPDX-License-Identifier: MIT
 r"""Atomic dipoles and quadrupoles from the descriptor's equivariant features.
 
-A dipole is a vector and a quadrupole a traceless symmetric tensor of the
-atom's surroundings, so they cannot come from the invariant features the
-energy and the charge are fitted on. The descriptor already carries what is
-needed: per atom, a set of channels that rotate as vectors (:math:`l = 1`)
-and as traceless tensors (:math:`l = 2`). The head mixes them,
+An invariant fitting net predicts coefficients on the descriptor features
+:math:`\mathcal D_i`, then mixes its equivariant channels:
 
 .. math::
     \mu_i = \frac1{C_1} \sum_c a_c(\mathcal D_i)\, X^{(1)}_{i,c},
     \qquad
-    Q_i = \frac1{C_2} \sum_c b_c(\mathcal D_i)\, X^{(2)}_{i,c},
+    Q_i = \frac1{C_2} \sum_c b_c(\mathcal D_i)\, X^{(2)}_{i,c}.
 
-with coefficients :math:`a`, :math:`b` fitted on the invariant features
-:math:`\mathcal D_i`. An invariant number times an equivariant tensor is
-equivariant, so the moments rotate with the frame by construction and nothing
-about rotations has to be learned.
-
-The network is DeePMD-kit's invariant fitting net with one output per
-channel, so the per-type nets, the precision, the seed and the serialization
-are its own. What this module adds is the map from a descriptor's packed
-harmonic coefficients to Cartesian components
-(:func:`cartesian_features`) and the contraction (:func:`contract`).
-
-Two descriptors hand out such features. DPA4 keeps a node state with every
-degree at full width (:math:`C_1 = C_2`, its channel count) through its
-message passing. DPA4C reduces its edges once into degree-wise moments, a
-few channels per degree (8 vectors and 4 tensors at 32 channels), before its
-invariant readout; only its uncompressed evaluation builds them in Python,
-the compressed kernel keeps them on the device.
+The moments rotate with the frame by construction. DPA4 supplies its node
+state at full channel width; DPA4C supplies degree-wise edge moments (8
+vectors and 4 tensors at width 32). :func:`cartesian_features` converts each
+packing to Cartesian components and :func:`contract` mixes the channels.
+DeePMD-kit's invariant fitting net owns the per-type networks, precision,
+seed and serialization. See ``docs/multipoles.md`` for configuration.
 """
 
 import functools

@@ -779,7 +779,7 @@ def _launch_one(run: _Run, part: Partition, device, charge_spin) -> _Launched:
         # charge head reuses, and it is what permits the graph lower -- a
         # caller outside one would be reporting the short-range energy alone.
         capture = (
-            local._capturing_backbone()
+            local._capturing_backbone(node_type)
             if run.long_range
             else contextlib.nullcontext({})
         )
@@ -1065,15 +1065,11 @@ def _born_charges_partitioned(
             if item.dipole is not None:
                 if item.contacts is not None:
                     raise NotImplementedError(
-                        "Born tensors of atomic dipoles with a `zbl` block"
+                        "Born tensors of atomic dipoles with a `zbl` block in inference"
                     )
                 moment = item.dipole
                 if item.envelope is not None:
                     moment = moment * item.envelope.to(moment.dtype)[:, None]
-                if part.n_node > part.n_owned:
-                    moment = torch.nn.functional.pad(
-                        moment, (0, 0, 0, part.n_node - part.n_owned)
-                    )
                 node = node + dipole_born_response(
                     moment, leaf, graph.edge_index, graph.edge_mask, part.n_node
                 ).to(node.dtype)

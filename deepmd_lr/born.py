@@ -164,26 +164,28 @@ def dipole_born_response(
     create_graph: bool = False,
 ) -> torch.Tensor:
     r"""What atomic dipoles add to the Born tensors, ``(N, 3, 3)``:
-    :math:`\sum_j \partial\mu_{jlpha} / \partial r_{ieta}`.
+    :math:`\sum_j \partial\mu_{j\alpha} / \partial r_{i\beta}`.
 
     The polarisation of charges and dipoles is :math:`P = \sum_j q_j r_j +
     \sum_j \mu_j`, and this is the second sum's derivative. No position
     stands in it, so it needs no pair form: a dipole depends on the atoms
-    through the edge vectors :math:`v_e = r_	ext{src} - r_	ext{dst}` only,
+    through the edge vectors :math:`v_e = r_\text{src} - r_\text{dst}` only,
     and
 
     .. math::
-        \sum_j rac{\partial\mu_{jlpha}}{\partial r_{ieta}}
-          = \sum_{e:\,	ext{src}(e)=i} G^lpha_{eeta}
-          - \sum_{e:\,	ext{dst}(e)=i} G^lpha_{eeta},
-        \qquad G^lpha_e = rac{\partial \sum_j \mu_{jlpha}}{\partial v_e}.
+        \sum_j \frac{\partial\mu_{j\alpha}}{\partial r_{i\beta}}
+          = \sum_{e:\,\text{src}(e)=i} G^\alpha_{e\beta}
+          - \sum_{e:\,\text{dst}(e)=i} G^\alpha_{e\beta},
+        \qquad G^\alpha_e = \frac{\partial \sum_j \mu_{j\alpha}}{\partial v_e}.
 
     Three backward passes, exact at any depth of message passing and in a
     periodic cell. Summed over the atoms it vanishes, so the acoustic sum
     rule stays the total charge. A quadrupole adds nothing: a uniform field
     couples to the dipole moment alone.
 
-    ``dipole`` is ``(N, 3)`` on the flat node axis, attached to ``edge_vec``.
+    ``dipole`` holds the owned atoms on the flat node axis, attached to
+    ``edge_vec``. Ghost rows need no padding: only the sum is differentiated;
+    its response is scattered onto all ``n_node`` nodes.
     """
     src = edge_index[0].to(torch.int64)
     dst = edge_index[1].to(torch.int64)

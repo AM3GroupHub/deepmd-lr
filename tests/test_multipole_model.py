@@ -76,6 +76,11 @@ def build_dpa4c(moments: int = 2, **descriptor):
     return roughened(get_model(cfg))
 
 
+@pytest.fixture(params=[build, build_dpa4c], ids=["dpa4", "dpa4c"])
+def build_multipole(request):
+    return request.param
+
+
 def rotation(seed: int = 4) -> torch.Tensor:
     rng = np.random.default_rng(seed)
     q, r = np.linalg.qr(rng.normal(size=(3, 3)))
@@ -87,8 +92,8 @@ def rotation(seed: int = 4) -> torch.Tensor:
 
 class TestMoments:
     @pytest.mark.parametrize("lmax", [1, 2])
-    def test_the_model_reports_them(self, lmax):
-        model = build(lmax)
+    def test_the_model_reports_them(self, build_multipole, lmax):
+        model = build_multipole(lmax)
         coord, atype, cell = frame(n_mol=6, box=10.0)
         out = evaluate(model, coord, atype, cell)
         n = atype.shape[1]
@@ -102,8 +107,8 @@ class TestMoments:
             assert torch.allclose(q, q.transpose(-1, -2), atol=1e-12)
             assert float(q.diagonal(dim1=-2, dim2=-1).sum(-1).abs().max()) < 1e-10
 
-    def test_they_rotate_with_the_frame(self):
-        model = build(2)
+    def test_they_rotate_with_the_frame(self, build_multipole):
+        model = build_multipole(2)
         coord, atype, cell = frame(n_mol=6, box=10.0)
         turn = rotation()
         here = evaluate(model, coord, atype, cell)
@@ -123,8 +128,8 @@ class TestMoments:
             there["force"], here["force"] @ turn.T, atol=1e-7, rtol=0
         )
 
-    def test_they_are_what_the_long_range_energy_sums(self):
-        model = build(2)
+    def test_they_are_what_the_long_range_energy_sums(self, build_multipole):
+        model = build_multipole(2)
         coord, atype, cell = frame(n_mol=6, box=10.0)
         out = evaluate(model, coord, atype, cell)
         assert isinstance(model.long_range_energy, MultipoleLongRangeEnergy)
@@ -139,8 +144,8 @@ class TestMoments:
         charges_only = model.long_range_energy(coord, out["charge"], cell).sum()
         assert abs(float(direct - charges_only)) > 1e-6
 
-    def test_one_frame_does_not_see_the_other(self):
-        model = build(1)
+    def test_one_frame_does_not_see_the_other(self, build_multipole):
+        model = build_multipole(1)
         a, b = frame(n_mol=6, box=10.0, seed=1), frame(n_mol=6, box=10.0, seed=2)
         both = evaluate(
             model, torch.cat([a[0], b[0]]), torch.cat([a[1], b[1]]),
@@ -156,8 +161,8 @@ class TestMoments:
 
 class TestDerivatives:
     @pytest.mark.parametrize("lmax", [1, 2])
-    def test_forces_and_virial_are_the_energy_gradient(self, lmax):
-        model = build(lmax)
+    def test_forces_and_virial_are_the_energy_gradient(self, build_multipole, lmax):
+        model = build_multipole(lmax)
         coord, atype, cell = frame(n_mol=8, box=10.0)
         out = evaluate(model, coord, atype, cell)
         force = out["force"][0]
@@ -196,8 +201,8 @@ class TestDerivatives:
             float(virial[0, 1] + virial[1, 0]), abs=1e-6
         )
 
-    def test_a_training_step_reaches_the_head(self):
-        model = build(2).train()
+    def test_a_training_step_reaches_the_head(self, build_multipole):
+        model = build_multipole(2).train()
         coord, atype, cell = frame(n_mol=6, box=10.0)
         out = model(coord, atype, box=cell)
         (out["energy"].sum() + out["force"].square().sum()).backward()
@@ -250,25 +255,25 @@ class TestBornTensor:
             ) / (12 * h)
             torch.testing.assert_close(added[atom, :, axis], column, atol=1e-7, rtol=0)
 
-    def test_the_dipoles_add_their_derivative(self):
-        self.dipole_part(build(2), *frame(n_mol=4, box=10.0))
+    def test_the_dipoles_add_their_derivative(self, build_multipole):
+        self.dipole_part(build_multipole(2), *frame(n_mol=4, box=10.0))
 
-    def test_the_sum_rule_is_still_the_total_charge(self):
-        model = build(2)
+    def test_the_sum_rule_is_still_the_total_charge(self, build_multipole):
+        model = build_multipole(2)
         coord, atype, cell = frame(n_mol=4, box=10.0)
         total = self.born(model, coord, atype, cell).sum(0)
         assert float(total.abs().max()) < 1e-8  # a neutral frame
 
-    def test_it_rotates_as_a_tensor(self):
-        model = build(2)
+    def test_it_rotates_as_a_tensor(self, build_multipole):
+        model = build_multipole(2)
         coord, atype, cell = frame(n_mol=4, box=10.0)
         turn = rotation()
         here = self.born(model, coord, atype, cell)
         there = self.born(model, coord @ turn.T, atype, cell @ turn.T)
         torch.testing.assert_close(there, turn @ here @ turn.T, atol=1e-8, rtol=0)
 
-    def test_a_loss_on_it_reaches_the_head(self):
-        model = build(1).train()
+    def test_a_loss_on_it_reaches_the_head(self, build_multipole):
+        model = build_multipole(1).train()
         model.compute_born = True
         coord, atype, cell = frame(n_mol=4, box=10.0)
         out = model(coord, atype, box=cell)
@@ -288,10 +293,11 @@ class TestEngine:
         return (t[0].cpu().numpy() for t in (coord, atype, cell))
 
     @pytest.mark.parametrize("lmax", [1, 2])
-    def test_partitions_are_the_serial_model(self, lmax):
+    def test_partitions_are_the_serial_model(self, build_multipole, lmax):
         from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
 
-        model = build(lmax, n_blocks=1)
+        settings = {"n_blocks": 1} if build_multipole is build else {}
+        model = build_multipole(lmax, **settings)
         system = frame(n_mol=16, box=14.0)
         coord, atype, cell = self.host(system)
         serial = evaluate(model, *system)
@@ -312,10 +318,11 @@ class TestEngine:
                     )
                     assert np.abs(out[key] - reference).max() < 1e-8, (n, merged, key)
 
-    def test_born_tensors_agree_on_every_route(self):
+    def test_born_tensors_agree_on_every_route(self, build_multipole):
         from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
 
-        model = build(2, n_blocks=1)
+        settings = {"n_blocks": 1} if build_multipole is build else {}
+        model = build_multipole(2, **settings)
         system = frame(n_mol=16, box=14.0)
         coord, atype, cell = self.host(system)
         serial = TestBornTensor.born(model, *system).cpu().numpy()
@@ -469,113 +476,56 @@ class TestDPA4C:
             descriptor.degree_channels[1]
         ]
 
-    def test_they_rotate_with_the_frame(self):
-        model = build_dpa4c(2)
-        coord, atype, cell = frame(n_mol=6, box=10.0)
-        turn = rotation()
-        here = evaluate(model, coord, atype, cell)
-        there = evaluate(model, coord @ turn.T, atype, cell @ turn.T)
-        assert float(here["dipole"].detach().abs().max()) > 1e-5
-        assert float(here["quadrupole"].detach().abs().max()) > 1e-5
-        assert float(there["energy"]) == pytest.approx(float(here["energy"]), abs=1e-8)
-        torch.testing.assert_close(
-            there["dipole"], here["dipole"] @ turn.T, atol=1e-9, rtol=0
-        )
-        quadrupole = here["quadrupole"]
-        torch.testing.assert_close(
-            there["quadrupole"], turn @ quadrupole @ turn.T, atol=1e-9, rtol=0
-        )
-        torch.testing.assert_close(
-            quadrupole, quadrupole.transpose(-1, -2), atol=1e-12, rtol=0
-        )
-        trace = quadrupole.diagonal(dim1=-2, dim2=-1).sum(-1)
-        assert float(trace.abs().max()) < 1e-10
+    @pytest.mark.parametrize("envelope", ["zbl", "charge_shield"])
+    def test_moments_with_short_contacts(self, envelope):
+        from deepmd_lr.nvalchemi import evaluate_partitioned
 
-    @pytest.mark.parametrize("lmax", [1, 2])
-    def test_forces_and_virial_are_the_energy_gradient(self, lmax):
-        model = build_dpa4c(lmax)
-        coord, atype, cell = frame(n_mol=8, box=10.0)
+        from .test_zbl import BLOCK, contact_frame
+
+        model = build_dpa4c(2)
+        if envelope == "zbl":
+            model.set_zbl(BLOCK)
+        else:
+            model.set_charge_shield([0.68, 0.87])
+        coord, atype, cell = contact_frame()
         out = evaluate(model, coord, atype, cell)
-        for atom, axis in [(0, 0), (13, 2)]:
 
-            def displaced(step, atom=atom, axis=axis):
-                moved = coord.clone()
-                moved[0, atom, axis] += step
-                return float(evaluate(model, moved, atype, cell)["energy"].sum())
+        def displaced(step):
+            moved = coord.clone()
+            moved[0, 1, 0] += step
+            return float(evaluate(model, moved, atype, cell)["energy"].sum())
 
-            assert -derivative(displaced) == pytest.approx(
-                float(out["force"][0, atom, axis]), abs=1e-7
-            )
-
-        def strained(step):
-            scale = 1 + step
-            energy = evaluate(model, coord * scale, atype, cell * scale)["energy"]
-            return float(energy.sum())
-
-        virial = out["virial"].reshape(3, 3)
-        torch.testing.assert_close(virial, virial.T, atol=1e-9, rtol=0)
-        assert -derivative(strained) == pytest.approx(
-            float(virial.diagonal().sum()), abs=1e-6
+        assert -derivative(displaced, h=1e-4) == pytest.approx(
+            float(out["force"][0, 1, 0]), abs=1e-6
         )
-
-    def test_a_training_step_reaches_the_head(self):
-        model = build_dpa4c(2).train()
-        coord, atype, cell = frame(n_mol=6, box=10.0)
-        out = model(coord, atype, box=cell)
-        (out["energy"].sum() + out["force"].square().sum()).backward()
-        grads = [p.grad for p in model.multipole_fitting.parameters()]
-        assert all(g is not None and torch.isfinite(g).all() for g in grads)
-        assert any(float(g.abs().max()) > 0 for g in grads)
-
-    def test_the_born_tensor_has_the_dipoles(self):
-        model = build_dpa4c(2)
-        system = frame(n_mol=4, box=10.0)
-        TestBornTensor.dipole_part(model, *system)
-        assert float(TestBornTensor.born(model, *system).sum(0).abs().max()) < 1e-8
-
-    def test_partitions_are_the_serial_model(self):
-        from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
-
-        model = build_dpa4c(2)
-        system = frame(n_mol=16, box=14.0)
-        coord, atype, cell = TestEngine.host(system)
-        serial = evaluate(model, *system)
-        born = TestBornTensor.born(model, *system).cpu().numpy()
-        for n in (1, 2, 4):
-            for merged in (False, True):
-                out = to_numpy(
-                    evaluate_partitioned(
-                        model, coord, atype, cell, n_partitions=n,
-                        devices=[DEVICE] * n, compute_virial=True,
-                        merge_backward=merged,
-                    )
-                )  # fmt: skip
-                assert out["energy"] == pytest.approx(float(serial["energy"]), abs=1e-8)
-                for key in ("force", "virial", "charge", "dipole", "quadrupole"):
-                    reference = (
-                        serial[key].detach().cpu().numpy().reshape(out[key].shape)
-                    )
-                    assert np.abs(out[key] - reference).max() < 1e-8, (n, merged, key)
-            out = to_numpy(
-                evaluate_partitioned(
-                    model, coord, atype, cell, n_partitions=n,
-                    devices=[DEVICE] * n, compute_born=True,
-                )
+        partitioned = evaluate_partitioned(
+            model, *TestEngine.host((coord, atype, cell)),
+            devices=[DEVICE] * 2, n_partitions=2, compute_virial=True,
+        )  # fmt: skip
+        for key in ("force", "virial", "dipole", "quadrupole"):
+            torch.testing.assert_close(
+                partitioned[key], out[key].reshape(partitioned[key].shape),
+                atol=1e-7, rtol=0,
             )  # fmt: skip
-            assert np.abs(out["born_charge"] - born).max() < 1e-8, n
-
-    def test_it_round_trips_through_serialization(self):
-        model = build_dpa4c(2)
-        system = frame(n_mol=6, box=10.0)
-        again = BaseModel.deserialize(model.serialize()).to(DEVICE).eval()
-        a, b = evaluate(model, *system), evaluate(again, *system)
-        for key in ("energy", "force", "charge", "dipole", "quadrupole"):
-            assert torch.allclose(a[key], b[key], atol=1e-10), key
+        if envelope == "zbl":
+            model.compute_born = True
+            with pytest.raises(NotImplementedError, match="zbl"):
+                evaluate(model, coord, atype, cell)
+        else:
+            TestBornTensor.dipole_part(model, coord, atype, cell)
+            born = TestBornTensor.born(model, coord, atype, cell)
+            partitioned = evaluate_partitioned(
+                model, *TestEngine.host((coord, atype, cell)),
+                devices=[DEVICE] * 2, n_partitions=2, compute_born=True,
+            )  # fmt: skip
+            torch.testing.assert_close(
+                partitioned["born_charge"], born, atol=1e-7, rtol=0
+            )
 
 
 class TestPlumbing:
-    def test_it_round_trips_through_serialization(self):
-        model = build(2)
+    def test_it_round_trips_through_serialization(self, build_multipole):
+        model = build_multipole(2)
         coord, atype, cell = frame(n_mol=6, box=10.0)
         again = BaseModel.deserialize(model.serialize()).to(DEVICE).eval()
         assert again.has_multipoles

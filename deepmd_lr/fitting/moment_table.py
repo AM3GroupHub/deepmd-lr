@@ -8,36 +8,21 @@ A multipole head on DPA4C reads the descriptor's degree-wise moments
         \sum_j \chi_{ij}\,\phi_{ijc}\,B^{(\ell)}_m(\hat u_{ij}),
     \qquad \ell = 1, 2,
 
-which the uncompressed descriptor builds on its way to the invariant
-features. The compressed kernel builds them on the device and returns the
-invariant features only. This module computes the few the head needs beside
-the kernel, so a model with a multipole head keeps the compressed backbone.
+which the compressed descriptor keeps inside its CUDA kernel. The head
+reads only the leading channels (8 vectors and 4 tensors at width 32).
+For each ordered type pair and fixed frame condition, tabulate
+:math:`\chi\phi_c` and :math:`\chi^4` using the descriptor's own edge stage.
+A cubic Hermite lookup, harmonics and one reduction then recover the moments
+without running a network over the edges. Forces differentiate that same
+:math:`C^1` interpolant.
 
-For one frame condition, :math:`\chi\phi_c` is a function of the distance
-alone for each ordered pair of types, and the moments of degree 1 and 2 read
-only the leading channels (8 and 4 of 32). So those functions and
-:math:`\chi^4` are tabulated once on a uniform grid, values and radial
-derivatives, by running the descriptor's own edge stage on a row of edges
-per pair; nothing of that stage is repeated here. A step then costs a
-cubic Hermite lookup per edge, the harmonics, and one reduction: no network
-on the edge axis. The interpolant is :math:`C^1` and its gradient is taken
-through the interpolation formula, so forces are the exact derivative of
-the energy the table gives.
-
-The table holds the types it has met, and grows when a new one appears: a
-model with the whole periodic table in its type map tabulates the pairs of
-the system at hand. Like the compressed kernel's own tables it is tied to
-the frame condition folded in at compression, and is rebuilt when that
-changes.
-
-In an evaluation on CUDA the lookup, the harmonics and the reduction run as
-one Triton kernel with a hand-written backward
-(:mod:`deepmd_lr.kernels.moments`); ``DP_LR_TRITON=0`` selects the plain
-torch route, which gives the same numbers and is the one with a second
-derivative.
+The table grows as new types appear and rebuilds for a new frame condition.
+CUDA float32 evaluation fuses lookup and reduction in
+:mod:`deepmd_lr.kernels.moments`; ``DP_LR_TRITON=0`` selects the torch route,
+which also supports second derivatives. See ``docs/multipoles.md`` for
+configuration and accuracy measurements.
 """
 
-import contextlib
 from typing import (
     Any,
 )
@@ -65,34 +50,6 @@ __all__ = ["MomentTable", "TABLE_STRIDE"]
 #: its fourth power (1e-10 of the moments here), while the float32 rounding
 #: of the tabulated values enters the slope divided by it: finer is not better.
 TABLE_STRIDE = 0.01
-
-
-@contextlib.contextmanager
-def _capturing_edges(descriptor: Any, into: dict) -> Any:
-    """Keep what ``descriptor`` hands its moment reduction, for one pass.
-
-    The reduction called is the class's own, and whatever the instance
-    carried under that name (a model capturing its backbone hooks it too) is
-    put back afterwards.
-    """
-    own = descriptor.__dict__.get("aggregate_moments")
-    reduce = type(descriptor).aggregate_moments
-
-    def capture(amplitude: Any, basis: Any, envelope: Any, *rest: Any) -> Any:
-        into.update(amplitude=amplitude, envelope=envelope)
-        return reduce(descriptor, amplitude, basis, envelope, *rest)
-
-    descriptor.aggregate_moments = capture
-    amp = getattr(descriptor, "use_amp_infer", False)
-    descriptor.use_amp_infer = False  # the table is built in full precision
-    try:
-        yield
-    finally:
-        if own is None:
-            del descriptor.aggregate_moments
-        else:
-            descriptor.aggregate_moments = own
-        descriptor.use_amp_infer = amp
 
 
 class MomentTable:
@@ -129,9 +86,10 @@ class MomentTable:
         #: ``((ntypes + 1)^2,)``: the row block of an ordered pair, -1 if
         #: not tabulated.
         self.pair_slot: torch.Tensor | None = None
-        #: The types tabulated, and whether those are all of them.
+        #: The types tabulated and the last CUDA type view checked. Holding
+        #: the view keeps its storage alive, so its address cannot be reused.
         self._known: set[int] = set()
-        self._complete = False
+        self._checked_types: tuple[torch.Tensor, tuple] | None = None
         self._condition: Any = None
 
     # -- building ---------------------------------------------------------
@@ -161,23 +119,27 @@ class MomentTable:
             edge_vec=edge_vec,
             edge_mask=torch.ones(pairs * rows, dtype=torch.bool, device=device),
         )
-        seen: dict = {}
-        with torch.enable_grad(), _capturing_edges(descriptor, seen):
-            # The uncompressed equations, whatever the descriptor dispatches
-            # to: the compressed kernel does not hand out its edges.
-            DescrptDPA4CDP.call_graph(
-                descriptor,
-                graph,
-                atype,
-                type_embedding=descriptor.type_embedding.call(),
-                charge_spin=None
+        with torch.enable_grad():
+            state = descriptor.require_charge_spin(
+                None
                 if condition is None
                 else torch.as_tensor([condition], dtype=dtype, device=device),
+                1,
+                edge_vec,
             )
-            envelope = seen["envelope"]
+            bias = None
+            if descriptor.charge_spin_embedding is not None:
+                _, bias = descriptor.charge_spin_embedding.call(state)
+                bias = bias.expand(pairs * rows, -1)
+            latent = descriptor.pair_film.pair_latent(descriptor.type_embedding.call())
+            # Only the radial stage, in full precision: no moment reduction,
+            # invariant readout, AMP dispatch, or temporary descriptor hooks.
+            amplitude, _, envelope, _ = DescrptDPA4CDP.build_edge_features(
+                descriptor, graph, atype, latent, bias
+            )
             columns = torch.cat(
                 [
-                    seen["amplitude"][:, : self.widths[0]] * envelope[:, None],
+                    amplitude[:, : self.widths[0]] * envelope[:, None],
                     (envelope**4)[:, None],
                 ],
                 dim=1,
@@ -199,24 +161,39 @@ class MomentTable:
         slot[center * (self.ntypes + 1) + neighbor] = torch.arange(pairs, device=device)
         self.pair_slot = slot
         self._known = set(types)
-        self._complete = len(self._known) == self.ntypes
-        self._condition = condition
+        self._checked_types = None
+        self._condition = None if condition is None else tuple(condition)
 
-    def ensure(self, atype: torch.Tensor, condition: Any) -> None:
+    def ensure(
+        self, atype: torch.Tensor, condition: Any,
+        *, type_source: torch.Tensor | None = None,
+    ) -> None:  # fmt: skip
         """Tabulate what ``atype`` needs and the table does not hold yet."""
+        condition = None if condition is None else tuple(condition)
         reusable = (
             self.table is not None
             and condition == self._condition
             and self.table.device == atype.device
         )
-        if reusable and self._complete:
+        if reusable and len(self._known) == self.ntypes:
             return  # every type there is: nothing to read off the device
+        # MD makes fresh views of an unchanged CUDA type buffer. Its version
+        # tracks in-place mutations; shape/stride/address distinguish views.
+        # CPU arrays can change through NumPy without a version increment,
+        # and inference tensors have no version: inspect those every time.
+        source = atype if type_source is None else type_source
+        key = None
+        if source.is_cuda and not source.is_inference():
+            key = (source.data_ptr(), source.shape, source.stride(), source._version)
+            if reusable and self._checked_types is not None:
+                if key == self._checked_types[1]:
+                    return
         present = set(atype[(atype >= 0) & (atype < self.ntypes)].unique().tolist())
-        if reusable:
-            if present <= self._known:
-                return
-            present |= self._known
-        self.build(sorted(present), condition, atype.device)
+        if not reusable or not present <= self._known:
+            if reusable:
+                present |= self._known
+            self.build(sorted(present), condition, atype.device)
+        self._checked_types = None if key is None else (source, key)
 
     # -- evaluating -------------------------------------------------------
 
@@ -225,11 +202,18 @@ class MomentTable:
         graph: Any,
         atype: torch.Tensor,
         condition: Any = None,
+        *,
+        type_source: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The moments on ``graph`` in the descriptor's own flat layout,
         ``(N, S)`` with the scalar block left zero: what
-        :func:`~deepmd_lr.fitting.multipole.cartesian_features` reads."""
-        self.ensure(atype, condition)
+        :func:`~deepmd_lr.fitting.multipole.cartesian_features` reads.
+
+        ``type_source`` is the original type buffer, before DeePMD's padding
+        clamp creates a fresh tensor. Its real types must match ``atype``;
+        using it for cache validation avoids a download on every MD step.
+        """
+        self.ensure(atype, condition, type_source=type_source)
         edge_vec = graph.edge_vec
         n_total = atype.shape[0]
         src, dst = graph.edge_index[0], graph.edge_index[1]

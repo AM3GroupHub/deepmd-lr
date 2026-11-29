@@ -569,6 +569,12 @@ class LongRangeEnergyModel(EnergyModel):
         #: runs inside to take along; None outside one and on the torch path.
         self._contacts: Contacts | None = None
 
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        # The moment table is derived from descriptor weights, not a buffer.
+        # This hook also runs when a parent module loads the model's state.
+        self._moment_table = None
+        super()._load_from_state_dict(*args, **kwargs)
+
     @property
     def effective_charge_filter(self) -> tuple[float, float] | None:
         """The filter applied now: the simulation-time override if one is set
@@ -974,20 +980,8 @@ class LongRangeEnergyModel(EnergyModel):
                 "`descriptor.call_graph`)."
             )
 
-    def _table_moments(self, graph: Any, atype_flat: torch.Tensor) -> torch.Tensor:
-        """A compressed DPA4C's moments for the multipole head, from the
-        radial table (:mod:`deepmd_lr.fitting.moment_table`), at the frame
-        condition the compression folded in."""
-        if self._moment_table is None:
-            self._moment_table = MomentTable(
-                backbone(self).descriptor, self.multipole_fitting.lmax
-            )
-        return self._moment_table(
-            graph, atype_flat, self._compressed_charge_spin
-        )
-
     @contextlib.contextmanager
-    def _capturing_backbone(self) -> Any:
+    def _capturing_backbone(self, atype: torch.Tensor | None = None) -> Any:
         """Yield a dict that fills with the descriptor's output as it runs.
 
         The tensors the charge head needs are local to DeePMD-kit's
@@ -1030,7 +1024,14 @@ class LongRangeEnergyModel(EnergyModel):
                 if self.has_multipoles and "equivariant" not in captured:
                     # The compressed kernel ran: it keeps its moments on the
                     # device, so the head's come from the radial table.
-                    captured["equivariant"] = self._table_moments(graph, atype_flat)
+                    if self._moment_table is None:
+                        self._moment_table = MomentTable(
+                            descriptor, self.multipole_fitting.lmax
+                        )
+                    captured["equivariant"] = self._moment_table(
+                        graph, atype_flat, self._compressed_charge_spin,
+                        type_source=atype,
+                    )  # fmt: skip
             return out
 
         self._capture_depth += 1
@@ -1530,7 +1531,7 @@ class LongRangeEnergyModel(EnergyModel):
             # alive; one pass covers every edge (`deepmd_lr.born`).
             if contacts is not None and self.has_multipoles:
                 raise NotImplementedError(
-                    "Born tensors of atomic dipoles with a `zbl` block"
+                    "Born tensors of atomic dipoles with a `zbl` block in inference"
                 )
             finish = None
             if contacts is not None:
@@ -1661,7 +1662,7 @@ class LongRangeEnergyModel(EnergyModel):
                 "no periodic images, but the frame has a cell. A model trained "
                 "with method 'isolated' runs on systems with no periodic axis."
             )
-        with self._capturing_backbone() as captured:
+        with self._capturing_backbone(atype) as captured:
             short_range = super().forward(
                 coord,
                 atype,
@@ -2034,6 +2035,7 @@ class LongRangeEnergyModel(EnergyModel):
             )
             if state is not None:
                 descriptor.apply_charge_state(state)
+        self._moment_table = None
         # Only successful compression changes the process-wide inference level.
         if level == 0:
             os.environ["DP_CUDA_INFER"] = "1"
