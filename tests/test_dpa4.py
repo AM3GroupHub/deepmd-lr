@@ -921,3 +921,138 @@ class TestEngine:
         evaluator(coord)
         one_device = torch.as_tensor(evaluator.results["born_charge"]).cpu().numpy()
         assert np.abs(one_device - reference).max() < 1e-8
+
+
+class TestSharedBackbone:
+    """Two theories on one DPA4, which DeePMD-kit does not share itself yet:
+    the plugin ties the weights (``same_as.tie_descriptor``)."""
+
+    @staticmethod
+    def build(extra_mace: dict | None = None, descriptor: dict | None = None):
+        from .test_charge_same_as import build, two_theory_config
+
+        cfg = two_theory_config(extra_mace)
+        cfg["shared_dict"]["des"] = copy.deepcopy(descriptor or DESCRIPTOR)
+        return build(cfg)
+
+    def test_the_weights_are_one_set_and_the_descriptors_two_modules(self):
+        models, wrapper, _ = self.build()
+        dft = models["ttt_dft"].atomic_model.descriptor
+        mace = models["ttt_mace"].atomic_model.descriptor
+        assert type(dft).__name__ == "DescrptDPA4" and dft is not mace
+        ours, theirs = list(dft.parameters()), list(mace.parameters())
+        assert len(ours) == len(theirs) > 0
+        assert all(p is q for p, q in zip(ours, theirs, strict=True))
+        # The optimizer sees one theory whole and the other's energy head.
+        n_dft = len(list(models["ttt_dft"].parameters()))
+        n_head = len(list(models["ttt_mace"].atomic_model.fitting_net.parameters()))
+        assert len(list(wrapper.parameters())) == n_dft + n_head
+
+    def test_charge_same_as_gives_both_theories_one_charge_head(self):
+        models, _, _ = self.build()
+        head = models["ttt_dft"].charge_fitting
+        for key in ("ttf_dft", "ttt_mace", "ttf_mace"):
+            assert models[key].charge_fitting is head, key
+        coord, atype, cell = frame(n_mol=2, box=8.0)
+        dft = models["ttt_dft"](coord, atype, box=cell)
+        mace = models["ttt_mace"](coord, atype, box=cell)
+        torch.testing.assert_close(dft["charge"], mace["charge"], atol=1e-12, rtol=0)
+        torch.testing.assert_close(
+            dft["energy_long_range"], mace["energy_long_range"], atol=1e-10, rtol=0
+        )
+
+    def test_one_theorys_batch_trains_the_backbone_and_its_own_head(self):
+        models, _, _ = self.build()
+        coord, atype, cell = frame(n_mol=2, box=8.0)
+        out = models["ttt_mace"](coord, atype, box=cell)
+        (out["energy"].sum() + out["force"].square().sum()).backward()
+
+        def moved(module):
+            return any(
+                p.grad is not None and p.grad.abs().sum() > 0
+                for p in module.parameters()
+            )
+
+        dft, mace = models["ttt_dft"], models["ttt_mace"]
+        assert moved(dft.atomic_model.descriptor)  # the same weights
+        assert moved(dft.charge_fitting)
+        assert moved(mace.atomic_model.fitting_net)
+        assert not moved(dft.atomic_model.fitting_net)
+
+    def test_an_inline_copy_of_the_descriptor_is_still_refused(self):
+        with pytest.raises(ValueError, match="share their descriptor"):
+            self.build({"descriptor": copy.deepcopy(DESCRIPTOR)})
+
+    def test_a_partial_level_is_refused(self):
+        from deepmd_lr.same_as import tie_descriptor
+
+        one = build_dpa4().atomic_model.descriptor
+        other = build_dpa4().atomic_model.descriptor
+        with pytest.raises(NotImplementedError, match="shared_level"):
+            tie_descriptor(other, one, 1)
+
+
+def test_two_theories_on_one_dpa4_train_through_the_cli(tmp_path):
+    """``dp train`` with two theories on one DPA4 and one charge head
+    (``shared_dict`` and ``charge_same_as``), a restart, and both heads read
+    back with the same backbone and the same charges."""
+    from deepmd_lr.ase import load_model
+
+    data = write_dataset(tmp_path)
+    descriptor = {**DESCRIPTOR, "precision": "float32"}
+    del descriptor["use_amp"]
+
+    def branch(seed: int, **extra) -> dict:
+        return {
+            "type": "dp_lr",
+            "type_map": "tm",
+            "descriptor": "des",
+            "fitting_net": {"type": "dpa4_ener", "neuron": [0], "seed": seed},
+            "long_range": {
+                "charge_net": {"neuron": [16, 16], "seed": 2},
+                "reciprocal": {"alpha": 0.4, "mesh_dimensions": [12, 12, 12]},
+            },
+            **extra,
+        }
+
+    heads = ("dft", "mace")
+    loss = {"type": "ener_lr", "start_pref_qn": 100.0, "limit_pref_qn": 100.0}
+    cfg = {
+        "model": {
+            "shared_dict": {"tm": ["O", "H"], "des": descriptor},
+            "model_dict": {
+                "dft": branch(1),
+                "mace": branch(3, charge_same_as="dft"),
+            },
+        },
+        "learning_rate": {"start_lr": 1e-4, "stop_lr": 1e-5, "decay_steps": 1},
+        "loss_dict": {head: dict(loss) for head in heads},
+        "training": {
+            "model_prob": dict.fromkeys(heads, 0.5),
+            "data_dict": {
+                head: {"training_data": {"systems": [str(data)], "batch_size": 1}}
+                for head in heads
+            },
+            "numb_steps": 4,
+            "disp_freq": 1,
+            "save_freq": 2,
+            "seed": 1,
+        },
+    }
+    inp = tmp_path / "input.json"
+    inp.write_text(json.dumps(cfg))
+    dp_train(str(inp), cwd=tmp_path)
+    checkpoint = tmp_path / "model.ckpt.pt"
+    coord, atype, _ = frame(n_mol=2, box=8.0)
+    cell = torch.eye(3, dtype=DT).unsqueeze(0) * 8.0
+    out = {}
+    for head in heads:
+        model = load_model(str(checkpoint), device="cpu", head=head)
+        assert type(backbone(model).descriptor).__name__ == "DescrptDPA4"
+        out[head] = model(coord.cpu(), atype.cpu(), box=cell)
+    # One backbone and one charge head; the energy heads are each theory's.
+    torch.testing.assert_close(out["dft"]["charge"], out["mace"]["charge"])
+    assert not torch.equal(out["dft"]["energy"], out["mace"]["energy"])
+    cfg["training"]["numb_steps"] = 6
+    inp.write_text(json.dumps(cfg))
+    dp_train(str(inp), "--restart", str(checkpoint), cwd=tmp_path)
