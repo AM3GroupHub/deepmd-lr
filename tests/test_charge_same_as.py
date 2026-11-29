@@ -300,3 +300,65 @@ class TestRoundTrip:
             models2["ttt_dft"].atomic_model.fitting_net
             is not models2["ttt_mace"].atomic_model.fitting_net
         )
+
+
+MULTIPOLE = {"neuron": [16, 16], "precision": "float64", "seed": 5, "lmax": 2}
+
+
+def with_moments(model: dict, heads=("ttt_dft", "ttt_mace"), **changes) -> dict:
+    """``model`` with a multipole head on the base branches ``heads``."""
+    for key in heads:
+        block = model["model_dict"][key]["long_range"]
+        block["multipole_net"] = {**MULTIPOLE, **changes.get(key, {})}
+    return model
+
+
+class TestMultipoleHead:
+    """The dipoles and quadrupoles are part of the one electrostatics: their
+    head is shared with the charge head."""
+
+    def test_one_multipole_head_for_four_branches(self):
+        models, wrapper, _ = build(with_moments(two_theory_config()))
+        head = models["ttt_dft"].multipole_fitting
+        assert head is not None
+        for key in HEADS[1:]:
+            assert models[key].multipole_fitting is head, key
+        n_dft = len(list(models["ttt_dft"].parameters()))
+        n_mace_fitting = len(
+            list(models["ttt_mace"].atomic_model.fitting_net.parameters())
+        )
+        assert len(list(wrapper.parameters())) == n_dft + n_mace_fitting
+
+    def test_both_theories_predict_the_same_moments(self):
+        models, _, _ = build(with_moments(two_theory_config()))
+        coord, atype, cell = frame()
+        dft = models["ttt_dft"](coord, atype, box=cell)
+        mace = models["ttt_mace"](coord, atype, box=cell)
+        assert float(dft["dipole"].abs().max()) > 0
+        for key in ("charge", "dipole", "quadrupole"):
+            torch.testing.assert_close(dft[key], mace[key], atol=1e-12, rtol=0)
+        torch.testing.assert_close(
+            dft["energy_long_range"], mace["energy_long_range"], atol=1e-10, rtol=0
+        )
+
+    def test_a_borrowing_batch_trains_the_shared_multipole_head(self):
+        models, _, _ = build(with_moments(two_theory_config()))
+        coord, atype, cell = frame()
+        out = models["ttf_mace"](coord, atype, box=cell)
+        (out["energy"].sum() + out["force"].square().sum()).backward()
+        grads = [p.grad for p in models["ttt_dft"].multipole_fitting.parameters()]
+        assert any(g is not None and g.abs().sum() > 0 for g in grads)
+
+    @pytest.mark.parametrize("heads", [("ttt_dft",), ("ttt_mace",)])
+    def test_a_head_on_one_side_only_is_refused(self, heads):
+        with pytest.raises(ValueError, match="on both branches, or on neither"):
+            normalized(with_moments(two_theory_config(), heads=heads))
+
+    def test_a_different_multipole_net_is_refused(self):
+        model = with_moments(two_theory_config(), ttt_mace={"lmax": 1})
+        with pytest.raises(ValueError, match=r"differs.*\['lmax'\]"):
+            normalized(model)
+
+    def test_a_default_written_out_matches_one_left_out(self):
+        model = with_moments(two_theory_config(), ttt_mace={"resnet_dt": True})
+        charge_groups(normalized(model)[0]["model"]["model_dict"])
