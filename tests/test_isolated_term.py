@@ -344,6 +344,25 @@ class TestInTheModel:
             out = model(coord, atype, box=None, charge_spin=cs)
             assert float(out["charge"].sum()) == pytest.approx(total, abs=1e-10)
 
+    def test_a_zero_box_means_no_cell(self):
+        """DeePMD-kit's training data system gives `nopbc` frames an all-zero
+        box (find_box = 0) and the pt_expt trainer passes it on: the model must
+        read it as no cell, not refuse it as a periodic frame."""
+        model = isolated_model()
+        coord, atype = molecule(seed=1)
+        ref = model(coord, atype, box=None)
+        zero = torch.zeros(1, 9, dtype=DT, device=DEVICE)
+        got = model(coord, atype, box=zero)
+        assert float(got["energy"]) == pytest.approx(float(ref["energy"]), rel=1e-12)
+        assert torch.allclose(got["force"], ref["force"], rtol=0, atol=1e-12)
+
+    def test_a_real_cell_is_still_refused(self):
+        model = isolated_model()
+        coord, atype = molecule()
+        box = (20.0 * torch.eye(3, dtype=DT, device=DEVICE)).reshape(1, 9)
+        with pytest.raises(ValueError, match="isolated"):
+            model(coord, atype, box=box)
+
     def test_serialization_round_trip_through_the_model(self):
         model = isolated_model()
         from deepmd.pt_expt.model.model import BaseModel

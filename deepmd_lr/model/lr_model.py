@@ -1645,6 +1645,12 @@ class LongRangeEnergyModel(EnergyModel):
         head reads its output (a second descriptor pass was 18% of the forward
         at 6520 atoms).
         """
+        if box is not None and not bool(box.detach().any()):
+            # DeePMD-kit's data system hands non-periodic (`nopbc`) frames to
+            # training as an all-zero box with `find_box = 0`, and the pt_expt
+            # trainer passes it on. No real cell is all zeros: it means none,
+            # which the short-range model and an `isolated` term both need.
+            box = None
         if self.has_long_range:
             charge_spin = resolve_charge_spin(self, charge_spin, atype.shape[0], coord)
         elif self._compressed_charge_spin is not None:
