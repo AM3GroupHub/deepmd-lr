@@ -33,6 +33,7 @@ The first runs 25 ps without wrapping and checks forces every 500 steps
 | [isolated_term](../tests/test_isolated_term.py) | periodic limit, invariances, differentiability and no-cell inference |
 | [joint_model](../tests/test_joint_model.py) | finite-difference forces and virial, shared backbone, training and serialization |
 | [charge_head](../tests/test_charge_head.py) | total-charge projection, masking and symmetries |
+| [softness](../tests/test_softness.py) | the softness-weighted projection (equal shares, exact total, scale invariance, gradcheck); a new head changing nothing, a charged frame's charge landing by softness, forces and virial, Born tensors, sharing, partitions with and without multipoles, short contacts, compression, evaluator and ASE reports, and `dp train` with a restart |
 | [born](../tests/test_born.py), [eps_inf](../tests/test_eps_inf.py) | tensor derivatives, sum rules, field forces and screening on each path |
 | [charge_filter](../tests/test_charge_filter.py) | exact zeros, total charge, C³ weights, force gradients and agreement across interfaces |
 | [neutrality_loss](../tests/test_neutrality_loss.py) | `ener_lr` penalty, schedule, gradients, schema and serialization |

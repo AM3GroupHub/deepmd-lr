@@ -96,6 +96,10 @@ def projection_shift(
     ``mask`` may be a weight in [0, 1] rather than a boolean, as the
     projection's may: with ``q_i = w_i (raw_i + shift)`` the shift is
     ``sum_i (q_i - w_i raw_i) / sum_i w_i`` over the atoms that carry weight.
+
+    With a softness the deficit is not shared equally, and this stays what it
+    measures, the deficit per atom ``(Q - sum_i w_i raw_i) / sum_i w_i``;
+    :func:`equilibration_delta` gives what each unit of softness received.
     """
     if mask is None:
         return (charge - raw_charge).mean(dim=-1)
@@ -219,6 +223,7 @@ def project_to_total_charge(
     raw_charge: Array,
     total_charge: Array | float = 0.0,
     mask: Array | None = None,
+    softness: Array | None = None,
 ) -> Array:
     r"""Shift raw per-atom charges so each frame carries its total charge.
 
@@ -231,6 +236,11 @@ def project_to_total_charge(
     are trained through the PME energy and any non-differentiable projection
     (clamping, rounding, a hard renormalization by division) would either
     block gradients or bias them.
+
+    With a ``softness`` (:mod:`deepmd_lr.fitting.softness`) the deficit is
+    shared in proportion to it instead, ``q_i = w_i (raw_i + s_i delta)`` with
+    ``delta = (Q - sum_j w_j raw_j) / sum_j w_j s_j``: the closed-form charge
+    equilibration. Equal softness everywhere is the uniform projection.
 
     Note the constraint is enforced *exactly*, not as a penalty term: a
     penalty would let a frame drift off-neutral during training, and a
@@ -252,6 +262,9 @@ def project_to_total_charge(
         that is how the short-contact envelope switches an atom's charge off
         (:mod:`deepmd_lr.zbl`), smoothly and whatever offset the raw charges
         carry.
+    softness
+        Optional ``(nf, nloc)`` positive weights of each atom's share of the
+        deficit. ``None`` shares it equally.
 
     Returns
     -------
@@ -273,7 +286,9 @@ def project_to_total_charge(
     # Padding atoms must not contribute to the sum they are being corrected by.
     masked = raw_charge * weight
     current = xp.sum(masked, axis=-1)  # (nf,)
-    n_real = xp.sum(weight, axis=-1)  # (nf,)
+    # What takes the deficit: the real atoms equally, or by their softness.
+    share = weight if softness is None else weight * xp.astype(softness, dtype)
+    capacity = xp.sum(share, axis=-1)  # (nf,)
 
     target = total_charge
     if not hasattr(target, "shape"):
@@ -282,8 +297,8 @@ def project_to_total_charge(
         target = xp.astype(xp.reshape(target, (-1,)), dtype)
 
     # Keep empty neutral/padding frames differentiable with a safe denominator.
-    safe_n = xp.where(n_real > 0, n_real, xp.ones_like(n_real))
-    empty = xp.zeros_like(n_real)
+    safe = xp.where(capacity > 0, capacity, xp.ones_like(capacity))
+    empty = xp.zeros_like(capacity)
     if (
         mask is not None
         and xp.isdtype(mask.dtype, "real floating")
@@ -292,9 +307,36 @@ def project_to_total_charge(
         # A closed envelope cannot carry Q != 0. Fail through non-finite
         # outputs (as ZBL contact overflow does), without synchronizing CUDA.
         empty = xp.where(target == 0, empty, xp.full_like(empty, float("nan")))
-    shift = xp.where(n_real > 0, (target - current) / safe_n, empty)
+    shift = xp.where(capacity > 0, (target - current) / safe, empty)
 
-    return (raw_charge + shift[..., None]) * weight
+    if softness is None:
+        return (raw_charge + shift[..., None]) * weight
+    return (raw_charge + xp.astype(softness, dtype) * shift[..., None]) * weight
+
+
+def equilibration_delta(
+    charge: torch.Tensor,
+    raw_charge: torch.Tensor,
+    mask: torch.Tensor | None,
+    softness: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The deficit per unit softness the projection shared out, ``(nf,)``.
+
+    With ``q_i = w_i (raw_i + s_i delta)`` this is ``delta = sum_i (q_i - w_i
+    raw_i) / sum_i w_i s_i``, measured from the two charge sets as
+    :func:`projection_shift` measures the shift. Without a softness it is that
+    shift. The Born tensor and the short-contact gradient hold it fixed.
+    """
+    if softness is None:
+        return projection_shift(charge, raw_charge, mask)
+    weight = torch.ones_like(charge) if mask is None else mask.to(charge.dtype)
+    carried = ((charge - raw_charge * weight) * (weight > 0)).sum(dim=-1)
+    capacity = (weight * softness.to(charge.dtype)).sum(dim=-1)
+    return torch.where(
+        capacity > 0,
+        carried / torch.where(capacity > 0, capacity, torch.ones_like(capacity)),
+        0.0,
+    )
 
 
 class ChargeFittingNetDP(InvarFitting):

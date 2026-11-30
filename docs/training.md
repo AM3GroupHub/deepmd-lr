@@ -138,6 +138,47 @@ multi-task run set it in each branch's `loss_dict` entry.
   `ener_spin`; a penalty-only loss (every `ener` prefactor zero) fails inside
   DeePMD-kit's own loss, so keep an energy term.
 
+### Sharing the deficit by softness: `softness_net`
+
+The projection gives every atom an equal share of the frame's deficit. With a
+`softness_net` block the share follows a softness `s_i > 0` that a second head
+predicts from the same features as the charges:
+
+```text
+q_i = w_i (raw_i + s_i delta),    delta = (Q - sum_j w_j raw_j) / sum_j w_j s_j
+```
+
+This is charge equilibration in closed form, with `raw_i = -chi_i / eta_i` and
+`s_i = 1 / eta_i` and no Coulomb coupling in the solve (QET's LQeq,
+arXiv:2511.07249). It costs two sums per frame and no extra reciprocal-space
+evaluation. A charge a frame gains or loses goes mostly to its soft atoms, a
+metal's for instance, without any atom being labelled as metal.
+
+```jsonc
+"long_range": {
+  "charge_net":   {"neuron": [64, 64, 64]},
+  "softness_net": {"neuron": [64, 64, 64]},   // the charge head's keys
+  "reciprocal":   {"method": "pme", "alpha": 0.4}
+}
+```
+
+- **A new head changes nothing.** Its output layer starts at zero, so every
+  softness is 1 and the projection is the uniform one; the head moves only
+  as training finds a reason.
+- **Only ratios matter.** Scaling every softness by one factor leaves the
+  charges unchanged. The head learns from frames whose deficit is not zero:
+  charged frames, mainly, since `ener_lr` drives a neutral frame's deficit
+  to zero. On neutral data alone expect it to stay close to equal shares.
+- **`rmse_qn` keeps its meaning**: the penalised `delta_f` is still the deficit
+  per atom, `(Q - sum w raw) / sum w`, however it is shared out.
+- **With `same_as` and `charge_same_as`** the softness head is shared like the
+  charge head; `charge_same_as` requires an identical block on both sides, or
+  none.
+- **It is reported** as `softness` by the model, the MD evaluator
+  (`results["softness"]`) and the ASE calculator.
+- **Not an electrode.** No Coulomb term enters the solve, so the shares do
+  not respond to the field: no image charges and no constant potential.
+
 ### Supervising the charges with Born tensors: `pref_bec`
 
 Energies and forces see the charges only through an energy quadratic in them.

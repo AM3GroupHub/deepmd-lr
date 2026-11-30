@@ -7,10 +7,18 @@ from deepmd_lr.fitting.charge import (
     ChargeFittingNetDP,
     project_to_total_charge,
 )
+from deepmd_lr.fitting.softness import (
+    SOFTNESS_VAR_NAME,
+    SoftnessFittingNet,
+    SoftnessFittingNetDP,
+)
 
 __all__ = [
     "CHARGE_VAR_NAME",
+    "SOFTNESS_VAR_NAME",
     "ChargeFittingNet",
     "ChargeFittingNetDP",
+    "SoftnessFittingNet",
+    "SoftnessFittingNetDP",
     "project_to_total_charge",
 ]

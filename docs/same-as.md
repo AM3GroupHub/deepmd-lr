@@ -60,7 +60,7 @@ as the model you asked for, so every divergence is refused, naming the branch:
 | written in a `same_as` branch | why it is refused |
 |---|---|
 | `descriptor`, `fitting_net`, `type_map`, ... | would be built, then discarded when the modules are aliased |
-| `long_range.charge_net`, `long_range.multipole_net` | hold weights, so they must be the same objects, not equal copies |
+| `long_range.charge_net`, `long_range.multipole_net`, `long_range.softness_net` | hold weights, so they must be the same objects, not equal copies |
 | a different `alpha` | the shared descriptor learned one split |
 | `fitting_net.dim_case_embd > 0` | gives each branch its own index in one shared buffer |
 | `same_as` pointing at another `same_as` branch | leaves it ambiguous which model is the original |

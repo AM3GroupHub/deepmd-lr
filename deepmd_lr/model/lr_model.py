@@ -83,6 +83,7 @@ from deepmd_lr.compress import (
 from deepmd_lr.fitting.charge import (
     charge_mask,
     check_charge_filter,
+    equilibration_delta,
     filter_charges,
     project_to_total_charge,
     projection_shift,
@@ -96,6 +97,11 @@ from deepmd_lr.fitting.multipole import (
     contract,
     equivariant_channels,
     state_source,
+)
+from deepmd_lr.fitting.softness import (
+    SOFTNESS_VAR_NAME,
+    softness_from_output,
+    zero_output_layer,
 )
 from deepmd_lr.lr.multipole import (
     build_term,
@@ -302,6 +308,10 @@ CHARGE_SHIELD_KEY = "charge_shield"
 #: quadrupole) beside its charge.
 MULTIPOLE_KEY = "multipole_net"
 
+#: Key in ``long_range``: the head giving every atom a softness, its share of
+#: the frame's total-charge deficit (:mod:`deepmd_lr.fitting.softness`).
+SOFTNESS_KEY = "softness_net"
+
 #: Key in ``long_range``: true freezes the short-range model, so that only the
 #: charge head trains.
 CHARGE_HEAD_ONLY_KEY = "train_charge_head_only"
@@ -403,9 +413,12 @@ class _Charges(NamedTuple):
     #: The charge head's output.
     raw: torch.Tensor
     #: What the Born tensor differentiates: the raw charges, or with a
-    #: short-contact envelope ``w (raw + shift)`` at a fixed shift.
+    #: short-contact envelope or a softness ``w (raw + s delta)`` at a fixed
+    #: ``delta``.
     local: torch.Tensor
-    #: ``(nf,)``, what the projection added to every atom that carries weight.
+    #: ``(nf,)``, the deficit per atom, ``(Q - sum w raw) / sum w``: what the
+    #: projection added to every atom without a softness, and what the
+    #: ``ener_lr`` loss penalises.
     shift: torch.Tensor
     #: The short-contact envelope the projection was weighted with, or None.
     #: In inference a leaf, a plain factor whose own derivative comes from
@@ -416,12 +429,27 @@ class _Charges(NamedTuple):
     #: envelope; None without one (and the quadrupole below ``lmax`` 2).
     dipole: torch.Tensor | None = None
     quadrupole: torch.Tensor | None = None
+    #: Every atom's softness, its share of the deficit, ``(nf, nloc)``; None
+    #: without a softness head (equal shares).
+    softness: torch.Tensor | None = None
+    #: ``(nf,)``, the deficit per unit softness: an atom received ``s delta``
+    #: (``shift`` itself without a softness).
+    delta: torch.Tensor | None = None
 
     @property
     def moments(self) -> dict[str, torch.Tensor]:
         """The moments beyond the charge, as the keywords a term takes."""
         pairs = (("dipole", self.dipole), ("quadrupole", self.quadrupole))
         return {name: value for name, value in pairs if value is not None}
+
+    @property
+    def shifted(self) -> torch.Tensor:
+        """``raw + s delta`` with ``delta`` held fixed, before the envelope
+        weighs it: what a local charge is per unit of envelope."""
+        delta = self.delta.detach()[:, None]
+        if self.softness is not None:
+            delta = self.softness * delta
+        return self.raw + delta
 
 
 class _Strained(NamedTuple):
@@ -528,6 +556,9 @@ class LongRangeEnergyModel(EnergyModel):
         #: The head giving every atom a dipole (and a quadrupole) beside its
         #: charge (``long_range.multipole_net``), or None.
         self.multipole_fitting = None
+        #: The head giving every atom its share of the frame's total-charge
+        #: deficit (``long_range.softness_net``), or None for equal shares.
+        self.softness_fitting = None
         #: The radial table a compressed DPA4C's moments come from, built on
         #: first use (not a module: it is a function of the weights).
         self._moment_table = None
@@ -631,6 +662,12 @@ class LongRangeEnergyModel(EnergyModel):
         """Whether the atoms carry dipoles (and quadrupoles) in the
         long-range term."""
         return self.multipole_fitting is not None
+
+    @property
+    def has_softness(self) -> bool:
+        """Whether a learned softness shares out the total-charge deficit
+        (otherwise every atom takes an equal share)."""
+        return self.softness_fitting is not None
 
     def long_range_energy_for(
         self, cell: Any, pbc: Any, settings: dict[str, Any] | None = None
@@ -794,6 +831,7 @@ class LongRangeEnergyModel(EnergyModel):
         )
         model.trained_charge_filter = trained_filter
         model.multipole_fitting = cls._build_multipole(data, descriptor)
+        model.softness_fitting = cls._build_softness(data, descriptor)
         block = data.get(LONG_RANGE_KEY) or {}
         if charge_fitting is not None:
             # The key's own value, or with bridging its radii: a normalized
@@ -912,6 +950,19 @@ class LongRangeEnergyModel(EnergyModel):
             descriptor, int(settings.get("lmax", 1))
         )
         return BaseFitting.get_class_by_type("multipole")(**settings)
+
+    @classmethod
+    def _build_softness(cls, data: dict, descriptor: Any) -> Any:
+        """The softness head of ``long_range.softness_net``, or None. A new
+        head starts at softness 1 everywhere: the equal shares it replaces."""
+        settings = (data.get(LONG_RANGE_KEY) or {}).get(SOFTNESS_KEY)
+        if settings is None:
+            return None
+        head = BaseFitting.get_class_by_type(SOFTNESS_VAR_NAME)(
+            **cls._head_settings(settings, data, descriptor)
+        )
+        zero_output_layer(head)
+        return head
 
     def _predict_charges(
         self,
@@ -1204,6 +1255,17 @@ class LongRangeEnergyModel(EnergyModel):
             "charge"
         ].reshape(-1)
 
+    def raw_softness(
+        self, features: torch.Tensor, atype_flat: Any
+    ) -> torch.Tensor | None:
+        """Every node's softness, ``(N,)``, from an already-computed
+        descriptor output; None without a softness head."""
+        head = self.softness_fitting
+        if head is None:
+            return None
+        output = head.call_graph(features, atype_flat)[head.var_name]
+        return softness_from_output(output.reshape(-1))
+
     def charge_envelope(
         self,
         atype_flat: torch.Tensor,
@@ -1297,6 +1359,9 @@ class LongRangeEnergyModel(EnergyModel):
         nf, nloc = atype.shape[0], atype.shape[1]
         atype_flat = atype.reshape(-1)
         raw = self.raw_charges(features, rot_mat, atype_flat).reshape(nf, nloc)
+        softness = self.raw_softness(features, atype_flat)
+        if softness is not None:
+            softness = softness.to(raw.dtype).reshape(nf, nloc)
         total = charge_spin[:, 0].to(raw.dtype) if charge_spin is not None else 0.0
         if contacts is not None:
             envelope = contacts.envelope.to(raw.dtype).reshape(nf, nloc)
@@ -1308,21 +1373,40 @@ class LongRangeEnergyModel(EnergyModel):
         weight = mask
         if envelope is not None:
             weight = envelope if mask is None else envelope * mask.to(raw.dtype)
-        projected = project_to_total_charge(raw, total, mask=weight)
+        projected = project_to_total_charge(
+            raw, total, mask=weight, softness=softness
+        )
         if not return_raw:
             return projected
         shift = projection_shift(projected, raw, weight)
+        delta = (
+            shift
+            if softness is None
+            else equilibration_delta(projected, raw, weight, softness)
+        )
         # The Born tensor differentiates the LOCAL charges, not the projected
-        # ones. The projection's shift is a global mean, which couples every
+        # ones. The projection's deficit is a global sum, which couples every
         # atom to every other one and would put unbounded distant terms into
         # a quantity that must be local -- see `deepmd_lr/born.py` -- so it is
-        # held fixed: the raw charges themselves without an envelope, and
-        # ``w (raw + shift)`` with one.
-        local = raw
-        if envelope is not None:
-            local = envelope * (raw + shift.detach()[:, None])
+        # held fixed: the raw charges themselves without an envelope or a
+        # softness, and ``w (raw + s delta)`` with either.
         dipole, quadrupole = self._moments(features, atype, equivariant, weight)
-        return _Charges(projected, raw, local, shift, envelope, dipole, quadrupole)
+        charges = _Charges(
+            projected,
+            raw,
+            raw,
+            shift,
+            envelope,
+            dipole,
+            quadrupole,
+            softness=softness,
+            delta=delta,
+        )
+        if envelope is not None:
+            return charges._replace(local=envelope * charges.shifted)
+        if softness is not None:
+            return charges._replace(local=charges.shifted)
+        return charges
 
     def _moments(
         self,
@@ -1429,6 +1513,9 @@ class LongRangeEnergyModel(EnergyModel):
         for key in ("dipole", "quadrupole"):
             if result.get(key) is not None:
                 out[key] = result[key] * screening_factor(self.eps_inf)
+        if result.get("softness") is not None:
+            # A weight, not a charge: reported as it is.
+            out["softness"] = result["softness"]
         return out
 
     def _charge_filter_for(
@@ -1453,16 +1540,26 @@ class LongRangeEnergyModel(EnergyModel):
                 "the Born tensor is built from the unfiltered charges"
             )
         total = charge_spin[:, 0] if charge_spin is not None else 0.0
+
+        def fallback(charges: _Charges) -> torch.Tensor | None:
+            # Where the total goes if the filter keeps no atom: as the
+            # projection shared it, by envelope and softness.
+            if charge_spin is None or (
+                charges.envelope is None and charges.softness is None
+            ):
+                return None
+            weight = mask.to(charges.projected.dtype)
+            for factor in (charges.envelope, charges.softness):
+                if factor is not None:
+                    weight = weight * factor
+            return weight
+
         return lambda charges: filter_charges(
             charges.projected,
             total,
             charge_filter,
             mask=mask,
-            fallback_weight=(
-                None
-                if charges.envelope is None or charge_spin is None
-                else charges.envelope * mask
-            ),
+            fallback_weight=fallback(charges),
         )
 
     def _shared_long_range(
@@ -1535,8 +1632,8 @@ class LongRangeEnergyModel(EnergyModel):
                 )
             finish = None
             if contacts is not None:
-                # d local / d w = raw + shift, per node.
-                through = (charges.raw + charges.shift.detach()[:, None]).detach()
+                # d local / d w = raw + s delta, per node.
+                through = charges.shifted.detach()
                 finish = functools.partial(
                     add_envelope_gradient, contacts=contacts, coefficient=through
                 )
@@ -1571,6 +1668,7 @@ class LongRangeEnergyModel(EnergyModel):
             "born": born,
             "dipole": charges.dipole,
             "quadrupole": charges.quadrupole,
+            "softness": charges.softness,
         }
 
     def _direct_long_range(
@@ -1626,6 +1724,7 @@ class LongRangeEnergyModel(EnergyModel):
             "force": -grad_coord,
             "virial": (-grad_eps).reshape(atype.shape[0], 9),
             "born": None,
+            "softness": charges.softness,
         }
 
     def forward(
@@ -1699,7 +1798,7 @@ class LongRangeEnergyModel(EnergyModel):
                 out[key] = short_range[key] + long_range[key]
         out["charge"] = long_range["charge"]
         out["charge_projection_shift"] = long_range["charge_projection_shift"]
-        for key in ("born_charge", "dipole", "quadrupole"):
+        for key in ("born_charge", "dipole", "quadrupole", "softness"):
             if key in long_range:
                 out[key] = long_range[key]
         out["energy_long_range"] = long_range["energy"]
@@ -2228,6 +2327,8 @@ class LongRangeEnergyModel(EnergyModel):
                 data[LONG_RANGE_KEY][MULTIPOLE_KEY] = (
                     self.multipole_fitting.serialize()
                 )
+            if self.has_softness:
+                data[LONG_RANGE_KEY][SOFTNESS_KEY] = self.softness_fitting.serialize()
             if self.trained_charge_filter is not None:
                 data[LONG_RANGE_KEY]["charge_filter"] = list(self.trained_charge_filter)
             if self.charge_shield is not None:
@@ -2254,6 +2355,8 @@ class LongRangeEnergyModel(EnergyModel):
             model.charge_fitting = BaseFitting.deserialize(block["charge_net"])
             if block.get(MULTIPOLE_KEY) is not None:
                 model.multipole_fitting = BaseFitting.deserialize(block[MULTIPOLE_KEY])
+            if block.get(SOFTNESS_KEY) is not None:
+                model.softness_fitting = BaseFitting.deserialize(block[SOFTNESS_KEY])
             settings = block.get(RECIPROCAL_KEY, block.get(_LEGACY_RECIPROCAL_KEY))
             model.long_range_energy = build_term(settings, model.has_multipoles)
             model.trained_charge_filter = check_charge_filter(

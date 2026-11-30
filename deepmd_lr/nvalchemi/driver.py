@@ -11,8 +11,9 @@ Two things are necessarily global and so happen after the gather:
 
 - **The total-charge projection.** ``sum_i q_i = Q_total`` is a constraint
   over every atom. Partitions produce *raw* charges and, for a model with a
-  short-contact term, each owned atom's envelope; the projection runs once on
-  the assembled vectors, the envelope as its weight.
+  short-contact term, each owned atom's envelope, and with a softness head
+  each owned atom's softness; the projection runs once on the assembled
+  vectors, the envelope as its weight and the softness as each atom's share.
 - **The reciprocal sum itself**, a structure factor over every atom. Split
   across ranks in a LAMMPS domain decomposition it gave 2.0% error at 2 ranks
   and 36.5% at 8.
@@ -55,6 +56,7 @@ from deepmd_lr.cell import pbc_flags
 from deepmd_lr.fitting.charge import (
     charge_mask,
     check_charge_filter,
+    equilibration_delta,
     filter_charges,
     project_to_total_charge,
     projection_shift,
@@ -115,6 +117,9 @@ class _Launched(NamedTuple):
     #: excluded types; the envelope weighs them after the gather.
     dipole: torch.Tensor | None = None
     quadrupole: torch.Tensor | None = None
+    #: The owned atoms' softness ``(n_owned,)`` from a softness head,
+    #: attached like ``raw``; None without one.
+    softness: torch.Tensor | None = None
 
 
 @dataclass
@@ -150,6 +155,9 @@ class _Run:
     #: beside the raw charges; None without a multipole head.
     dipole: torch.Tensor | None = None
     quadrupole: torch.Tensor | None = None
+    #: Every atom's softness ``(N,)``, gathered beside the raw charges; None
+    #: without a softness head.
+    softness: torch.Tensor | None = None
 
     @property
     def n_atoms(self) -> int:
@@ -545,6 +553,7 @@ def evaluate_partitioned(
             envelope=run.envelope,
             dipole=run.dipole,
             quadrupole=run.quadrupole,
+            softness=run.softness,
         )
     )
     born_grads = None
@@ -552,7 +561,7 @@ def evaluate_partitioned(
         # Before the charge-response force, which backpropagates through the
         # same raw charges without retaining the graph.
         result["born_charge"], born_grads = _born_charges_partitioned(
-            run, launched, result["charge"], eps_inf, result["charge_shift"]
+            run, launched, result["charge"], eps_inf, result["charge_delta"]
         )
     response = _charge_response_force(
         run,
@@ -561,6 +570,7 @@ def evaluate_partitioned(
         born_grads,
         result.get("dE_dw"),
         (result.get("dE_dmu"), result.get("dE_dQ")),
+        result.get("dE_ds"),
     )
     return _assembled(result, response, compute_virial, eps_inf, run.merged)
 
@@ -700,6 +710,11 @@ def _prepared(
         merged=merge_backward and _merges_backward(model),
         dipole=_moment_buffer(model, 1, n_atoms, (3,), dtype, home),
         quadrupole=_moment_buffer(model, 2, n_atoms, (3, 3), dtype, home),
+        softness=(
+            torch.ones(n_atoms, dtype=dtype, device=home)
+            if long_range and getattr(model, "has_softness", False)
+            else None
+        ),
     )
 
 
@@ -824,6 +839,9 @@ def _launch_one(run: _Run, part: Partition, device, charge_spin) -> _Launched:
             dipole, quadrupole = _partition_moments(
                 local, captured, node_type, part.n_owned
             )
+        softness = None
+        if run.softness is not None:
+            softness = _partition_softness(local, captured, node_type, part.n_owned)
         return _Launched(
             part,
             out,
@@ -836,7 +854,20 @@ def _launch_one(run: _Run, part: Partition, device, charge_spin) -> _Launched:
             contacts,
             dipole,
             quadrupole,
+            softness,
         )
+
+
+def _partition_softness(model, captured, node_type, n_owned: int):
+    """The owned atoms' softness from the captured backbone, attached to the
+    partition's graph like the raw charges."""
+    if not _usable_capture(captured):
+        raise NotImplementedError(
+            "a model with a softness head needs the shared backbone capture, "
+            "but this partition's forward did not give one. The usual cause "
+            "is DP_CUDA_INFER >= 2 on an uncompressed model; set it below 2."
+        )
+    return model.raw_softness(captured["features"], node_type)[:n_owned]
 
 
 def _partition_moments(model, captured, node_type, n_owned: int):
@@ -871,6 +902,7 @@ def _gather(run: _Run, launched: list[_Launched]) -> None:
     home, dtype = run.home, run.dtype
     for item in launched:
         part, out, raw, envelope = item.part, item.out, item.raw, item.envelope
+        softness = item.softness
         v = part.views(home, dtype)
         per_atom = out["energy"].reshape(-1).detach().to(home, dtype)
         # With one merged backward the force and virial come later, from
@@ -895,6 +927,8 @@ def _gather(run: _Run, launched: list[_Launched]) -> None:
                 run.raw_charge.copy_(raw.detach().to(home, dtype))
             if envelope is not None:
                 run.envelope.copy_(envelope.detach().to(home, dtype))
+            if softness is not None:
+                run.softness.copy_(softness.detach().to(home, dtype))
             for buffer, moment in moments:
                 if moment is not None:
                     buffer.copy_(moment.detach().to(home, dtype))
@@ -906,6 +940,8 @@ def _gather(run: _Run, launched: list[_Launched]) -> None:
             run.raw_charge.index_copy_(0, v["owned"], raw.detach().to(home, dtype))
         if envelope is not None:
             run.envelope.index_copy_(0, v["owned"], envelope.detach().to(home, dtype))
+        if softness is not None:
+            run.softness.index_copy_(0, v["owned"], softness.detach().to(home, dtype))
         for buffer, moment in moments:
             if moment is not None:
                 buffer.index_copy_(0, v["owned"], moment.detach().to(home, dtype))
@@ -974,7 +1010,7 @@ def _csr_views(graph) -> bool:
 
 
 def _born_charges_partitioned(
-    run: _Run, launched: list[_Launched], charge, eps_inf: float, shift=None
+    run: _Run, launched: list[_Launched], charge, eps_inf: float, delta=None
 ) -> tuple[torch.Tensor, list]:
     r"""Born effective charge tensors, assembled across partitions.
 
@@ -982,10 +1018,10 @@ def _born_charges_partitioned(
     term, which arrives already projected (``charge``). The derivative half
     uses the **raw** charges of the atoms a partition owns, which its halo
     covers in full (one cutoff for DPA4C, one per shell for DPA4), and
-    therefore partitions exactly. With a short-contact envelope the local
-    charge is ``w (raw + shift)`` at the fixed ``shift`` the projection
-    found, as local as the raw one. Each partition contributes both halves of
-    the pair sum for every edge it owns::
+    therefore partitions exactly. With a short-contact envelope or a softness
+    the local charge is ``w (raw + s delta)`` at the fixed ``delta`` the
+    projection found, as local as the raw one. Each partition contributes
+    both halves of the pair sum for every edge it owns::
 
         + 1/2 (r_e (x) g_e)  ->  dst(e)     always owned
         - 1/2 (r_e (x) g_e)  ->  src(e)     owned OR a ghost
@@ -1021,24 +1057,31 @@ def _born_charges_partitioned(
             # features hang off the leaf `forward_common_lower_graph` made,
             # numerically identical to `graph.edge_vec`.
             leaf = cap if cap is not None else graph.edge_vec
-            local = raw
-            if item.envelope is not None:
-                shifted = raw + shift.to(device=raw.device, dtype=raw.dtype)
-                local = item.envelope * shifted
+            local = shifted = raw
+            if item.envelope is not None or item.softness is not None:
+                fixed = delta.to(device=raw.device, dtype=raw.dtype)
+                if item.softness is not None:
+                    fixed = item.softness * fixed
+                local = shifted = raw + fixed
+                if item.envelope is not None:
+                    local = item.envelope * shifted
             (g,) = torch.autograd.grad(local.sum(), leaf, retain_graph=True)
             # The charge response may reuse this cotangent only where it is
             # `d raw_dst / d edge_vec`, each edge reaching its own
-            # destination's charge alone: a one-hop descriptor.
+            # destination's charge alone: a one-hop descriptor, and no
+            # softness moving with the edges beside the raw charge.
             reusable = None
             if (
                 cap is not None
                 and run.hops == 1
                 and (item.envelope is None or item.contacts is not None)
+                and item.softness is None
             ):
                 reusable = g
             if item.contacts is not None:
-                # The envelope was a plain factor: d local / d w = raw + shift.
-                # Out of place, so that `reusable` stays the head's own share.
+                # The envelope was a plain factor: d local / d w = raw + s
+                # delta. Out of place, so that `reusable` stays the head's own
+                # share.
                 g = add_envelope_gradient(
                     g.clone(), item.contacts, _on_nodes(shifted, part)
                 )
@@ -1096,6 +1139,7 @@ def _charge_response_force(
     born_grads: list | None = None,
     dE_dw=None,
     dE_dmoments: tuple = (None, None),
+    dE_ds=None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""The force (and virial) from charges shifting as atoms move.
 
@@ -1132,7 +1176,9 @@ def _charge_response_force(
     ``dE_dmoments`` are the energy's derivatives with respect to every atom's
     dipole and quadrupole, for a model with a multipole head: the moments
     move with the atoms as the charges do, and ``sum_j (dE/dmu_j . mu_j +
-    dE/dQ_j : Q_j)`` is back-propagated with them.
+    dE/dQ_j : Q_j)`` is back-propagated with them. ``dE_ds``, for a model
+    with a softness head, adds ``sum_j dE/ds_j s_j`` the same way: a
+    softness is as local as a raw charge.
     """
     home, dtype = run.home, run.dtype
     force = torch.zeros((run.n_atoms, 3), dtype=dtype, device=home)
@@ -1153,6 +1199,9 @@ def _charge_response_force(
                 through = dE_dw[owned].to(device=raw.device, dtype=raw.dtype)
                 if item.contacts is None:
                     response = response + (item.envelope * through).sum()
+            if item.softness is not None:
+                slope = dE_ds[owned].to(device=raw.device, dtype=raw.dtype)
+                response = response + (item.softness * slope).sum()
             for moment, slope in zip(
                 (item.dipole, item.quadrupole), dE_dmoments, strict=True
             ):
@@ -1230,12 +1279,15 @@ def _long_range_global(
     envelope=None,
     dipole=None,
     quadrupole=None,
+    softness=None,
 ) -> dict:
     """The global half: project the charges, then evaluate the reciprocal sum.
 
     ``term`` is the long-range term to evaluate, by default the model's own.
     ``envelope`` is every atom's short-contact factor (None without a ``zbl``
-    term): the projection's weight, ``q_i = w_i (raw_i + shift)``.
+    term): the projection's weight, ``q_i = w_i (raw_i + shift)``. ``softness``
+    is every atom's share of the deficit (None: equal shares), ``q_i = w_i
+    (raw_i + s_i delta)``; ``dE_ds`` and ``charge_delta`` then come back too.
 
     Returns the direct force ``-dE/dr`` at fixed charge, and ``dE/dq`` with
     respect to the raw charges -- with an envelope also ``dE/dw`` -- and the
@@ -1273,20 +1325,30 @@ def _long_range_global(
     total_charge = 0.0 if condition is None else condition[:, 0]
     types = torch.as_tensor(atype, dtype=torch.int64, device=device).reshape(1, -1)
     mask = charge_mask(model, types)
-    weight, envelope_t = mask, None
+    weight, envelope_t, softness_t = mask, None, None
     if envelope is not None:
         envelope_t = envelope.detach().reshape(1, n_atoms).clone().requires_grad_(True)
         weight = envelope_t * mask.to(dtype)
-    charge = projected = project_to_total_charge(charge_t, total_charge, mask=weight)
+    if softness is not None:
+        softness_t = softness.detach().reshape(1, n_atoms).clone().requires_grad_(True)
+    charge = projected = project_to_total_charge(
+        charge_t, total_charge, mask=weight, softness=softness_t
+    )
     if charge_filter is not None:
         # Inside this graph, so dE/dq below already carries the filter to the
-        # charge-response force.
+        # charge-response force. With no atom kept, the total goes where the
+        # projection would have put it.
+        fallback = None
+        if envelope_t is not None or softness_t is not None:
+            fallback = weight.to(dtype)
+            if softness_t is not None:
+                fallback = fallback * softness_t
         charge = filter_charges(
             charge,
             total_charge,
             charge_filter,
             mask=mask,
-            fallback_weight=weight if envelope_t is not None else None,
+            fallback_weight=fallback,
         )
     if term is None:
         term = model.long_range_energy
@@ -1309,24 +1371,35 @@ def _long_range_global(
         "w": envelope_t,
         "mu": dipole_t,
         "Q": quadrupole_t,
+        "s": softness_t,
     }
     leaves = {key: leaf for key, leaf in leaves.items() if leaf is not None}
     grads = dict(
         zip(leaves, torch.autograd.grad(total, list(leaves.values())), strict=True)
     )
 
+    shift = projection_shift(projected, charge_t, weight).reshape(()).detach()
     out = {
         "charge": charge.reshape(-1).detach(),
         "energy_long_range": total.detach(),
         "atom_energy_long_range": atom_energy.reshape(-1).detach(),
         "force_long_range": -grads["coord"].reshape(n_atoms, 3).detach(),
         "dE_dq": grads["charge"].reshape(-1).detach(),
-        # What the projection added to every atom that carries weight: the
-        # Born tensor differentiates the charges with this shift held fixed.
-        "charge_shift": projection_shift(projected, charge_t, weight)
-        .reshape(())
-        .detach(),
+        # The deficit per atom, what the projection added to every atom that
+        # carries weight when the shares are equal.
+        "charge_shift": shift,
+        # The deficit per unit softness: the Born tensor differentiates the
+        # charges with it held fixed. The shift itself without a softness.
+        "charge_delta": shift,
     }
+    if softness_t is not None:
+        out["charge_delta"] = (
+            equilibration_delta(projected, charge_t, weight, softness_t)
+            .reshape(())
+            .detach()
+        )
+        out["dE_ds"] = grads["s"].reshape(-1).detach()
+        out["softness"] = softness_t.reshape(-1).detach()
     if eps is not None:
         out["virial_long_range"] = -grads["eps"].reshape(3, 3).detach()
     if envelope_t is not None:

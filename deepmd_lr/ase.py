@@ -420,6 +420,9 @@ class LongRangeCalculator(Calculator):
         for key, name in (("dipole", "dipoles"), ("quadrupole", "quadrupoles")):
             if key in out:
                 self.results[name] = out[key][0].detach().cpu().numpy()
+        # Each atom's share of the total-charge deficit, with a softness head.
+        if "softness" in out:
+            self.results["softness"] = out["softness"][0].detach().cpu().numpy()
 
 
 def _charge_spin_condition(charge_spin: Any, device: Any) -> torch.Tensor | None:

@@ -489,6 +489,21 @@ def _long_range_args() -> Argument:
         "twice as fine as charges need. The other keys are the charge "
         "head's.",
     )
+    softness_net = Argument(
+        "softness_net",
+        [dict, None],
+        charge_fitting_args(),
+        optional=True,
+        default=None,
+        doc="A head giving every atom a softness, its share of the frame's "
+        "total-charge deficit: q_i = w_i (raw_i + s_i delta), delta = "
+        "(Q - sum_j w_j raw_j) / sum_j w_j s_j, the closed-form charge "
+        "equilibration (QET's LQeq) with no Coulomb coupling in the solve. "
+        "Omitted, every atom takes an equal share. A new head starts with "
+        "every softness 1, the equal shares. Only ratios matter, so it is "
+        "learned from frames whose deficit is not zero, such as charged "
+        "ones. The keys are the charge head's.",
+    )
     return Argument(
         LONG_RANGE_KEY,
         dict,
@@ -499,6 +514,7 @@ def _long_range_args() -> Argument:
             charge_shield,
             charge_head_only,
             multipole_net,
+            softness_net,
         ],
         optional=True,
         default=None,

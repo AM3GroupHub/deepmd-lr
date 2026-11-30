@@ -28,8 +28,9 @@ The invariant
     A ``same_as`` branch is the base branch's config **verbatim** except
     ``long_range.reciprocal``, and at runtime it *is* the base model with a
     different ``long_range_energy`` bolted on. There is exactly **one**
-    ``atomic_model``, **one** ``charge_fitting`` and, with a multipole head,
-    **one** ``multipole_fitting`` per group.
+    ``atomic_model``, **one** ``charge_fitting`` and, with a multipole or a
+    softness head, **one** ``multipole_fitting`` or ``softness_fitting`` per
+    group.
 
 Everything here follows from that. Note in particular what it makes free:
 because there is literally one ``atomic_model`` object, the per-type energy
@@ -90,9 +91,9 @@ CHARGE_SAME_AS_KEY = "charge_same_as"
 #: is refused rather than silently ignored.
 _BRANCH_ALLOWED = frozenset({SAME_AS_KEY, "long_range", "model_branch_alias", "info"})
 
-#: What such a branch may write inside ``long_range``. `charge_net` and
-#: `multipole_net` are excluded deliberately: they are parameter-bearing
-#: modules and must be the same objects across the group.
+#: What such a branch may write inside ``long_range``. `charge_net`,
+#: `multipole_net` and `softness_net` are excluded deliberately: they are
+#: parameter-bearing modules and must be the same objects across the group.
 _LONG_RANGE_ALLOWED = frozenset({"reciprocal", "pme"})
 
 
@@ -150,6 +151,38 @@ def _normalized_multipole_net(block: dict[str, Any] | None) -> dict | None:
     block = copy.deepcopy(block)
     lmax = int(block.pop("lmax", 1))
     return {"lmax": lmax, **_normalized_charge_net(block)}
+
+
+def _validated_softness(
+    branch: dict[str, Any], base: dict[str, Any], key: str, owner: str
+) -> None:
+    """The softness head is shared with the charge head it serves, or
+    neither branch has one: how the deficit is shared out is part of the
+    charges."""
+    from deepmd_lr.model.lr_model import SOFTNESS_KEY
+
+    def normalized(block: dict[str, Any] | None) -> dict | None:
+        return None if block is None else _normalized_charge_net(block)
+
+    own = normalized(branch["long_range"].get(SOFTNESS_KEY))
+    theirs = normalized(base["long_range"].get(SOFTNESS_KEY))
+    if (own is None) != (theirs is None):
+        without = key if own is None else owner
+        raise ValueError(
+            f"branch {without!r} has no `{SOFTNESS_KEY}` and the other side "
+            f"of its `{CHARGE_SAME_AS_KEY}` has one. How the total charge is "
+            "shared out is part of the shared charges; write the block on "
+            "both branches, or on neither."
+        )
+    if own != theirs:
+        differing = sorted(
+            k for k in set(own) | set(theirs) if own.get(k) != theirs.get(k)
+        )
+        raise ValueError(
+            f"branch {key!r}: its `{SOFTNESS_KEY}` block differs from "
+            f"{owner!r}'s in {differing}. One softness head has one "
+            "configuration; write it identically on both branches."
+        )
 
 
 def _validated_charge_owner(
@@ -217,6 +250,7 @@ def _validated_charge_owner(
             f"{owner!r}'s in {differing}. One multipole head has one "
             "configuration; write it identically on both branches."
         )
+    _validated_softness(branch, base, key, owner)
     if _alpha(base["long_range"]) != _alpha(branch["long_range"]):
         raise ValueError(
             f"branch {key!r}: alpha differs from {owner!r}. One charge head "
@@ -515,6 +549,7 @@ def _alias_groups(wrapper: Any) -> None:
             link.atomic_model = base.atomic_model
             link.charge_fitting = base.charge_fitting
             link.multipole_fitting = base.multipole_fitting
+            link.softness_fitting = base.softness_fitting
             # A plain bool: assigning a Module here would register a submodule
             # and recurse into the state dict.
             link._same_as_link = True
@@ -524,10 +559,12 @@ def _alias_groups(wrapper: Any) -> None:
     for owner, members in charge_groups(model_dict).items():
         head = wrapper.model[owner].charge_fitting
         moments = wrapper.model[owner].multipole_fitting
+        softness = wrapper.model[owner].softness_fitting
         for key in members[1:]:
             _require_shared_descriptor(wrapper, owner, key)
             wrapper.model[key].charge_fitting = head
             wrapper.model[key].multipole_fitting = moments
+            wrapper.model[key].softness_fitting = softness
 
 
 def install() -> None:

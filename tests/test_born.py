@@ -319,8 +319,13 @@ class TestGuards:
             "envelope",
             "dipole",
             "quadrupole",
+            "softness",
+            "delta",
         )
         assert every.dipole is None and every.quadrupole is None
+        # Without a softness head the shares are equal: delta is the shift.
+        assert every.softness is None
+        torch.testing.assert_close(every.delta, every.shift)
         torch.testing.assert_close(every.projected, one)
 
 

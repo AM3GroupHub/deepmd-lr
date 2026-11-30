@@ -157,6 +157,10 @@ must be one charge model, and each way it could not be is refused:
 - **An identical `multipole_net` block, or none on either side**: atomic
   dipoles and quadrupoles ([multipoles](multipoles.md)) are part of the same
   electrostatics, so their head is shared with the charge head.
+- **An identical `softness_net` block, or none on either side**: how the
+  total charge is shared out
+  ([softness](training.md#sharing-the-deficit-by-softness-softness_net)) is
+  part of the charges, so that head is shared too.
 - **The owner is a base branch**: not a `same_as` link, not borrowing itself.
 
 Everything but the descriptor is checked as the config is read. "Sharing the

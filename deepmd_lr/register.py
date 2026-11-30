@@ -26,9 +26,10 @@ from deepmd_lr import (  # schema args; `same_as`, EMA, compression, loss hooks
     loss,
     same_as,
 )
-from deepmd_lr.fitting import (  # registers the `charge`, `multipole` heads
+from deepmd_lr.fitting import (  # registers the `charge`, `multipole`, ... heads
     charge,
     multipole,
+    softness,
 )
 from deepmd_lr.model import (  # registers the `dp_lr` model type
     lr_model,
@@ -59,6 +60,7 @@ __all__ = [
     "argcheck",
     "charge",
     "multipole",
+    "softness",
     "compress",
     "ema_default",
     "loss",

@@ -48,9 +48,9 @@ def predict(model, charge_spin=None, n_frames=2):
     seen = {}
     original = lr_model.project_to_total_charge
 
-    def spy(raw, total, mask=None):
+    def spy(raw, total, mask=None, **kwargs):
         seen["raw"], seen["mask"] = raw, mask
-        return original(raw, total, mask=mask)
+        return original(raw, total, mask=mask, **kwargs)
 
     lr_model.project_to_total_charge = spy
     try:
