@@ -50,6 +50,23 @@ model and reference charges, ``sqrt(eps_inf)``; it is a setting, not fitted,
 so the term fixes the sign and the size of the charges as well as their
 response. Frames of a system without the label contribute nothing. The
 tensor is differentiated once more for the gradient, as the forces are.
+
+The Hessian term
+----------------
+``start_pref_h``/``limit_pref_h``, DeePMD-kit's own prefactors, supervise
+the Hessian against a ``hessian`` label (``hessian.npy``, ``(3N, 3N)`` per
+frame in eV/A^2, e.g. a teacher's) by ``hessian_rows`` random rows per step
+rather than all ``3N``: each row is one more backward pass, and a full
+Hessian costs ``3N`` of them. The rows are drawn afresh every step, shared by
+the frames of the batch, and the term
+
+    pref_h * mean (H_rows - H_label_rows)^2        (loss_func "mse")
+
+estimates the full Hessian's mean square error without bias. The model
+computes them (:mod:`deepmd_lr.hessian`) only when this loss asks it to, and
+only as a ``same_as`` pseudo-head of the main branch, whose data are the
+Hessian-labelled systems: then no other system loads a ``(3N)^2`` label or
+pays for rows. Elsewhere the model refuses at the first step.
 """
 
 from __future__ import annotations
@@ -71,6 +88,15 @@ SHIFT_KEY = "charge_projection_shift"
 #: ``(nf, nloc, 3, 3)`` and ``(nf, nloc * 9)``.
 BORN_KEY = "born_charge"
 
+#: The Hessian rows the model reports, ``(nf, k, 3 nloc)``, which rows they
+#: are, ``(k,)``, and the label they are compared with, ``(nf, (3 nloc)^2)``.
+ROWS_KEY = "hessian_rows"
+ROW_INDEX_KEY = "hessian_row_index"
+HESSIAN_KEY = "hessian"
+
+#: Rows per step when ``hessian_rows`` is not given.
+DEFAULT_HESSIAN_ROWS = 4
+
 
 class LongRangeEnergyLoss(EnergyLoss):
     """:class:`EnergyLoss` plus ``pref_qn`` times the squared (or absolute)
@@ -87,6 +113,9 @@ class LongRangeEnergyLoss(EnergyLoss):
     bec_scale
         The factor from the model's Born tensors to the labels',
         ``sqrt(eps_inf)``.
+    hessian_rows
+        Rows of each frame's Hessian supervised per step when
+        ``start_pref_h``/``limit_pref_h`` are set; at least ``3N`` gives all.
     **kwargs
         Everything :class:`EnergyLoss` takes.
     """
@@ -99,6 +128,7 @@ class LongRangeEnergyLoss(EnergyLoss):
         start_pref_bec: float = 0.0,
         limit_pref_bec: float = 0.0,
         bec_scale: float = 1.0,
+        hessian_rows: int = DEFAULT_HESSIAN_ROWS,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -108,6 +138,9 @@ class LongRangeEnergyLoss(EnergyLoss):
             raise ValueError("start_pref_bec and limit_pref_bec must be >= 0")
         if not bec_scale > 0:
             raise ValueError(f"bec_scale must be positive, got {bec_scale!r}")
+        if int(hessian_rows) < 1:
+            raise ValueError(f"hessian_rows must be >= 1, got {hessian_rows!r}")
+        self.hessian_rows = int(hessian_rows)
         self.start_pref_qn = float(start_pref_qn)
         self.limit_pref_qn = float(limit_pref_qn)
         self.has_qn = self.start_pref_qn != 0.0 or self.limit_pref_qn != 0.0
@@ -138,7 +171,7 @@ class LongRangeEnergyLoss(EnergyLoss):
         loss, more_loss = super().call(
             learning_rate, natoms, model_dict, label_dict, mae=mae
         )
-        if not (self.has_qn or self.has_bec):
+        if not (self.has_qn or self.has_bec or self.has_h):
             return loss, more_loss
         import array_api_compat
 
@@ -183,6 +216,27 @@ class LongRangeEnergyLoss(EnergyLoss):
             more_loss["rmse_bec"] = self.display_if_exist(xp.sqrt(l2), found)
             if mae or absolute:
                 more_loss["mae_bec"] = self.display_if_exist(l1, found)
+        if self.has_h:
+            if ROWS_KEY not in model_dict:
+                raise ValueError(
+                    f"loss '{LOSS_TYPE}' with a Hessian prefactor needs a 'dp_lr' "
+                    f"model that reports `{ROWS_KEY}`: this one does not. The "
+                    "rows are computed in training only, when this loss sets "
+                    "the model's `hessian_rows`"
+                )
+            rows = model_dict[ROWS_KEY]
+            index = model_dict[ROW_INDEX_KEY]
+            xp = array_api_compat.array_namespace(rows)
+            nf, n_dof = rows.shape[0], rows.shape[-1]
+            found = label_dict[f"find_{HESSIAN_KEY}"]
+            label = xp.reshape(label_dict[HESSIAN_KEY], (nf, n_dof, n_dof))
+            diff = xp.astype(rows - xp.take(label, index, axis=1), loss.dtype)
+            pref = scheduled(self.start_pref_h, self.limit_pref_h)
+            l2, l1 = xp.mean(diff * diff), xp.mean(xp.abs(diff))
+            loss = loss + found * pref * (l1 if absolute else l2)
+            more_loss["rmse_h"] = self.display_if_exist(xp.sqrt(l2), found)
+            if mae or absolute:
+                more_loss["mae_h"] = self.display_if_exist(l1, found)
         # Upstream's aggregate is sqrt of the whole objective; keep it so.
         more_loss["rmse"] = xp.sqrt(loss)
         self.l2_l = loss
@@ -197,6 +251,7 @@ class LongRangeEnergyLoss(EnergyLoss):
         data["start_pref_bec"] = self.start_pref_bec
         data["limit_pref_bec"] = self.limit_pref_bec
         data["bec_scale"] = self.bec_scale
+        data["hessian_rows"] = self.hessian_rows
         return data
 
     @classmethod
@@ -208,6 +263,7 @@ class LongRangeEnergyLoss(EnergyLoss):
             "start_pref_bec": data.pop("start_pref_bec", 0.0),
             "limit_pref_bec": data.pop("limit_pref_bec", 0.0),
             "bec_scale": data.pop("bec_scale", 1.0),
+            "hessian_rows": data.pop("hessian_rows", DEFAULT_HESSIAN_ROWS),
         }
         data["@class"] = "EnergyLoss"
         base = EnergyLoss.deserialize(data).serialize()
@@ -244,6 +300,15 @@ def install() -> None:
                         "'dp_lr' model with a `long_range` block"
                     )
                 _model.compute_born = True
+            if loss.has_h:
+                # The model computes Hessian rows only when asked to; DeePMD-kit's
+                # pt_expt trainer never turns its own Hessian on.
+                if not hasattr(_model, "hessian_rows"):
+                    raise ValueError(
+                        f"loss '{LOSS_TYPE}' with a Hessian prefactor needs a "
+                        "'dp_lr' model"
+                    )
+                _model.hessian_rows = loss.hessian_rows
             return loss
         return current(loss_params, start_lr, _ntypes, _model)
 

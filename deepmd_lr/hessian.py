@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: MIT
+r"""Hessians of a ``dp_lr`` model, and the long-range part by the chain rule.
+
+The long-range energy is quadratic in the charges, ``E = ½ qᵀ J(x) q``, with
+``J`` the smooth Ewald kernel (and the slab correction) evaluated by
+nvalchemiops, whose derivatives stop at second order. The charges are
+DeePMD-kit's network output, ``q(x; θ)``, plain PyTorch to any order. A
+Hessian needs two position derivatives of ``E`` and a Hessian *loss* one more,
+in the weights, which reaches ``J`` only through the charges:
+
+.. math::
+    H v = E_{xx} v + E_{xq} p + D^\mathsf{T}(E_{qx} v + E_{qq} p)
+        + \sum_j \varphi_j \nabla^2 q_j\, v,
+    \qquad p = D v,\ D = \partial q / \partial x,\ \varphi = J q.
+
+Every derivative of ``E`` there is a linear or bilinear map in charge space,
+and so is every derivative of those maps with respect to the charges:
+
+========================  =========================================  ======
+operator                  value                                      order
+========================  =========================================  ======
+:class:`_Potential`       ``J c``                                    0
+:class:`_BilinearForce`   ``d/dx (cᵀ J d)``                          1
+:class:`_Mixed`           ``J_x[a] c``                               1
+:class:`_Curvature`       ``cᵀ J_xx[a, ·] d``                        2
+:class:`_Third`           ``J_xx[a, b] c``                           2
+========================  =========================================  ======
+
+Each is a custom autograd function whose backward is built from the others,
+so autograd composes them, through the charges, to any order. In positions
+they go to second order, which is all a Hessian takes; beyond it they return
+nothing, and a Hessian loss differentiates the weights only. nvalchemiops is
+asked for at most a second derivative throughout, except for
+:class:`_Third`'s ``J_xx[a, b] c``: it reaches the loss gradient (never the
+Hessian itself) and is a central difference, fourth order, of
+:class:`_Mixed`'s exact second derivatives along ``b``.
+"""
+
+import contextlib
+import os
+from collections.abc import (
+    Iterator,
+)
+from typing import (
+    Any,
+    NamedTuple,
+)
+
+import torch
+
+__all__ = [
+    "LongRangeHessian",
+    "full_hessian",
+    "hessian_rows",
+    "long_range_energy",
+    "sample_rows",
+    "total_energy",
+]
+
+#: The step of the central difference for the one third-order coefficient,
+#: in angstrom. Its truncation error goes as the step to the fourth power
+#: over the kernel width (about 1 A), and float64 rounding as 1e-16 over the
+#: step: both stay below 1e-11 relative.
+THIRD_ORDER_STEP = 1e-3
+
+
+class LongRangeHessian(NamedTuple):
+    """The long-range sum, and what stays fixed while it is differentiated:
+    the cell, the mask of atoms that carry charge."""
+
+    term: Any
+    box: torch.Tensor | None
+    mask: torch.Tensor | None
+    step: float = THIRD_ORDER_STEP
+
+    def energy(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        """The summed energy of charges ``c`` at positions ``x``."""
+        return self.term(x, c, self.box, mask=self.mask).sum()
+
+
+def long_range_energy(
+    lr: LongRangeHessian, coord: torch.Tensor, charge: torch.Tensor
+) -> torch.Tensor:
+    """The summed long-range energy, differentiable twice in positions and to
+    any order in the charges (the module docstring says how)."""
+    return _Energy.apply(coord, charge, lr)
+
+
+# --------------------------------------------------------------------------
+# What nvalchemiops is asked for: first and second derivatives of E(x; c).
+# --------------------------------------------------------------------------
+
+
+def _leaf(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().requires_grad_(True)
+
+
+def _position_gradient(lr: LongRangeHessian, x, c) -> torch.Tensor:
+    """``dE/dx`` at charges ``c``."""
+    with torch.enable_grad():
+        xl = _leaf(x)
+        (g,) = torch.autograd.grad(lr.energy(xl, c.detach()), xl)
+    return g
+
+
+def _potential(lr: LongRangeHessian, x, c) -> torch.Tensor:
+    """``J c = dE/dc`` at charges ``c``."""
+    with torch.enable_grad():
+        cl = _leaf(c)
+        (g,) = torch.autograd.grad(lr.energy(x.detach(), cl), cl)
+    return g
+
+
+def _bilinear_force(lr: LongRangeHessian, x, c, d, same: bool) -> torch.Tensor:
+    """``d/dx (cᵀ J d)``, by ``cᵀ J d = ½ [E(c + d) − E(c − d)]``."""
+    if same:
+        return 2.0 * _position_gradient(lr, x, c)
+    return 0.5 * (_position_gradient(lr, x, c + d) - _position_gradient(lr, x, c - d))
+
+
+def _mixed(lr: LongRangeHessian, x, c, a) -> torch.Tensor:
+    """``J_x[a] c``: the charge gradient of ``a · dE/dx`` at charges ``c``."""
+    with torch.enable_grad():
+        xl, cl = _leaf(x), _leaf(c)
+        (gx,) = torch.autograd.grad(lr.energy(xl, cl), xl, create_graph=True)
+        (g,) = torch.autograd.grad((gx * a.detach()).sum(), cl)
+    return g
+
+
+def _curvature(lr: LongRangeHessian, x, c, d, a, same: bool) -> torch.Tensor:
+    """``cᵀ J_xx[a, ·] d``: the position gradient of ``a · d/dx (cᵀ J d)``."""
+
+    def at(charge):
+        with torch.enable_grad():
+            xl = _leaf(x)
+            energy = lr.energy(xl, charge.detach())
+            (gx,) = torch.autograd.grad(energy, xl, create_graph=True)
+            (h,) = torch.autograd.grad((gx * a.detach()).sum(), xl)
+        return h
+
+    if same:
+        return 2.0 * at(c)
+    return 0.5 * (at(c + d) - at(c - d))
+
+
+def _third(lr: LongRangeHessian, x, c, a, b) -> torch.Tensor:
+    """``J_xx[a, b] c``, the one third-order coefficient: a fourth-order
+    central difference of :func:`_mixed` along ``b``, which it is linear in."""
+    scale = b.detach().abs().max()
+    if not bool(scale > 0):
+        return torch.zeros_like(c)
+    unit, h = b.detach() / scale, lr.step
+
+    def at(step):
+        return _mixed(lr, x.detach() + step * unit, c, a)
+
+    slope = (8.0 * (at(h) - at(-h)) - (at(2 * h) - at(-2 * h))) / (12.0 * h)
+    return scale * slope
+
+
+# --------------------------------------------------------------------------
+# The operators: each one's backward is built from the others.
+# --------------------------------------------------------------------------
+
+
+class _Energy(torch.autograd.Function):
+    """``E(x, q)``; its gradients are ``½ d/dx (qᵀ J q)`` and ``J q``."""
+
+    @staticmethod
+    def forward(ctx, x, q, lr):
+        ctx.save_for_backward(x, q)
+        ctx.lr = lr
+        return lr.energy(x.detach(), q.detach())
+
+    @staticmethod
+    def backward(ctx, g):
+        x, q = ctx.saved_tensors
+        lr = ctx.lr
+        gx = gq = None
+        if ctx.needs_input_grad[0]:
+            gx = g * 0.5 * _BilinearForce.apply(x, q, q, lr, True)
+        if ctx.needs_input_grad[1]:
+            gq = g * _Potential.apply(x, q, lr)
+        return gx, gq, None
+
+
+class _Potential(torch.autograd.Function):
+    """``J c``. Symmetric in charge space; ``d/dx (gᵀ J c)`` in positions."""
+
+    @staticmethod
+    def forward(ctx, x, c, lr):
+        ctx.save_for_backward(x, c)
+        ctx.lr = lr
+        return _potential(lr, x, c)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, c = ctx.saved_tensors
+        lr = ctx.lr
+        gx = gc = None
+        if ctx.needs_input_grad[0]:
+            gx = _BilinearForce.apply(x, g, c, lr, False)
+        if ctx.needs_input_grad[1]:
+            gc = _Potential.apply(x, g, lr)
+        return gx, gc, None
+
+
+class _BilinearForce(torch.autograd.Function):
+    """``d/dx (cᵀ J d)``, an ``(nf, nloc, 3)`` vector. ``same`` marks ``c`` and
+    ``d`` as one tensor, which halves the work."""
+
+    @staticmethod
+    def forward(ctx, x, c, d, lr, same):
+        ctx.save_for_backward(x, c, d)
+        ctx.lr, ctx.same = lr, same
+        return _bilinear_force(lr, x, c, d, same)
+
+    @staticmethod
+    def backward(ctx, a):
+        x, c, d = ctx.saved_tensors
+        lr, same = ctx.lr, ctx.same
+        gx = gc = gd = None
+        if ctx.needs_input_grad[0]:
+            gx = _Curvature.apply(x, c, d, a, lr, same)
+        if same:
+            # One tensor in both places: autograd adds the two, computed once.
+            if ctx.needs_input_grad[1]:
+                gc = 2.0 * _Mixed.apply(x, c, a, lr)
+            return gx, gc, None, None, None
+        if ctx.needs_input_grad[1]:
+            gc = _Mixed.apply(x, d, a, lr)
+        if ctx.needs_input_grad[2]:
+            gd = _Mixed.apply(x, c, a, lr)
+        return gx, gc, gd, None, None
+
+
+class _Mixed(torch.autograd.Function):
+    """``J_x[a] c``, a charge vector; ``a`` is a fixed direction."""
+
+    @staticmethod
+    def forward(ctx, x, c, a, lr):
+        ctx.save_for_backward(x, c, a)
+        ctx.lr = lr
+        return _mixed(lr, x, c, a)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, c, a = ctx.saved_tensors
+        lr = ctx.lr
+        gx = gc = None
+        if ctx.needs_input_grad[0]:
+            gx = _Curvature.apply(x, g, c, a, lr, False)
+        if ctx.needs_input_grad[1]:
+            gc = _Mixed.apply(x, g, a, lr)
+        return gx, gc, None, None
+
+
+class _Curvature(torch.autograd.Function):
+    """``cᵀ J_xx[a, ·] d``, an ``(nf, nloc, 3)`` vector: second order in
+    positions, the last a Hessian needs."""
+
+    @staticmethod
+    def forward(ctx, x, c, d, a, lr, same):
+        ctx.save_for_backward(x, c, d, a)
+        ctx.lr, ctx.same = lr, same
+        return _curvature(lr, x, c, d, a, same)
+
+    @staticmethod
+    def backward(ctx, b):
+        x, c, d, a = ctx.saved_tensors
+        lr = ctx.lr
+        gc = gd = None
+        # No position gradient: a third derivative in positions is not needed
+        # for a Hessian, nor for a Hessian loss, which differentiates weights.
+        if ctx.same:
+            if ctx.needs_input_grad[1]:
+                gc = 2.0 * _Third.apply(x, c, a, b, lr)
+            return None, gc, None, None, None, None
+        if ctx.needs_input_grad[1]:
+            gc = _Third.apply(x, d, a, b, lr)
+        if ctx.needs_input_grad[2]:
+            gd = _Third.apply(x, c, a, b, lr)
+        return None, gc, gd, None, None, None
+
+
+class _Third(torch.autograd.Function):
+    """``J_xx[a, b] c``, a charge vector, symmetric in charge space."""
+
+    @staticmethod
+    def forward(ctx, x, c, a, b, lr):
+        ctx.save_for_backward(x, c, a, b)
+        ctx.lr = lr
+        return _third(lr, x, c, a, b)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, c, a, b = ctx.saved_tensors
+        gc = _Third.apply(x, g, a, b, ctx.lr) if ctx.needs_input_grad[1] else None
+        return None, gc, None, None, None
+
+
+# --------------------------------------------------------------------------
+# The model's energy as a plain function of the positions, and its rows.
+# --------------------------------------------------------------------------
+
+#: Inference switches whose kernels have no second derivative: DeePMD-kit's
+#: fused fitting and compressed DPA4C (``DP_CUDA_INFER``), DPA4's Triton and
+#: CuTe kernels, and bf16 autocast. DeePMD-kit reads them at every call.
+KERNEL_SWITCHES = ("DP_CUDA_INFER", "DP_TRITON_INFER", "DP_CUTE_INFER", "DP_AMP_INFER")
+
+
+@contextlib.contextmanager
+def kernels_off() -> Iterator[None]:
+    """Every inference switch at 0 for the block, restored afterwards: their
+    kernels would leave terms out of a Hessian without an error, and the
+    plain PyTorch path they replace is exact. A process that compressed a
+    model sets ``DP_CUDA_INFER=1`` for good; a Hessian taken there needs this.
+    """
+    saved = {key: os.environ.get(key) for key in KERNEL_SWITCHES}
+    try:
+        for key in KERNEL_SWITCHES:
+            os.environ[key] = "0"
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def check_ready(model: Any) -> None:
+    """Refuse what cannot give an exact Hessian, naming the fix."""
+    from deepmd_lr.model.lr_model import (
+        _is_compressed,
+    )
+
+    if _is_compressed(model):
+        raise NotImplementedError(
+            "a compressed model has no second derivative: its descriptor runs "
+            "from spline tables through a CUDA operator with a first-order "
+            "backward only. Compute Hessians on the uncompressed model."
+        )
+    if getattr(model, "has_multipoles", False):
+        raise NotImplementedError(
+            "Hessians with a multipole head are not supported yet; the "
+            "long-range chain rule covers charges only"
+        )
+
+
+def total_energy(
+    model: Any,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    charge_spin: torch.Tensor | None = None,
+    fparam: torch.Tensor | None = None,
+    aparam: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The model's energy, summed over frames, as a function of ``coord``
+    that autograd can differentiate twice and more.
+
+    The neighbour graph is rebuilt from ``coord``, as DeePMD-kit's own
+    Hessian does, so the edges follow the positions instead of being a
+    detached leaf. On it: the short-range model weighted by the
+    short-contact envelope, the ZBL pair term, both by their torch formulas,
+    and the long-range term on the charges the shared backbone gives, by the
+    chain rule of :func:`long_range_energy`.
+    """
+    from deepmd.pt_expt.utils.graph_builder import (
+        build_neighbor_graph_for_method,
+    )
+
+    from deepmd_lr.fitting.charge import (
+        charge_mask,
+    )
+    from deepmd_lr.lr.multipole import (
+        isolated_multipole_term_for,
+    )
+
+    atomic = model.atomic_model
+    graph = build_neighbor_graph_for_method(
+        "dense",
+        coord,
+        atype,
+        box,
+        float(model.get_rcut()),
+        getattr(atomic, "pair_excl", None),
+    )
+    atype_flat = atype.reshape(-1)
+    with model._capturing_backbone(atype) as captured:
+        with model._enveloping_energy(atype_flat):
+            ret = atomic.forward_common_atomic_graph(
+                graph,
+                atype_flat,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+            )
+    energy = ret["energy"].sum()
+    edges = (graph.edge_index, graph.edge_vec, graph.edge_mask)
+    if model.zbl is not None:
+        energy = energy + model.zbl.atomic_energy(atype_flat, *edges).sum()
+    if not model.has_long_range:
+        return energy
+    mask = charge_mask(model, atype)
+    charges = model._charges_from_features(
+        captured["features"],
+        captured["rot_mat"],
+        atype,
+        charge_spin,
+        mask,
+        edges,
+        return_raw=True,
+    )
+    charge = model._charge_filter_for(charge_spin, mask)(charges)
+    term = (
+        model.long_range_energy
+        if box is not None
+        else isolated_multipole_term_for(model.long_range_energy)
+    )
+    lr = LongRangeHessian(term, box, mask)
+    return energy + long_range_energy(lr, coord, charge)
+
+
+def sample_rows(n_dof: int, k: int, device: Any) -> torch.Tensor:
+    """``k`` distinct row indices out of ``n_dof`` (all of them, in order,
+    when ``k >= n_dof``)."""
+    if k >= n_dof:
+        return torch.arange(n_dof, device=device)
+    return torch.randperm(n_dof, device=device)[:k]
+
+
+#: Atoms evaluated together when rows are taken as copies of the batch. Below
+#: this a pass is bound by launch latency and copies come almost free; above
+#: it the copies cost their full time and their memory (GB10, float64 DPA4C:
+#: 16 rows of 60 atoms 3.5x faster than one by one, of 480 atoms no faster).
+ATOMS_PER_PASS = 1024
+
+
+def _repeated(t: torch.Tensor | None, k: int) -> torch.Tensor | None:
+    """``t`` with its frame axis repeated ``k`` times, copy after copy."""
+    if t is None:
+        return None
+    return t.repeat(k, *([1] * (t.ndim - 1)))
+
+
+def hessian_rows(
+    model: Any,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    rows: torch.Tensor,
+    *,
+    charge_spin: torch.Tensor | None = None,
+    fparam: torch.Tensor | None = None,
+    aparam: torch.Tensor | None = None,
+    create_graph: bool = False,
+    rows_per_pass: int | None = None,
+) -> torch.Tensor:
+    """Rows ``rows`` of every frame's Hessian, ``(nf, k, 3 nloc)`` in eV/A^2.
+
+    Row ``r`` is ``d/dx (dE/dx_r)``, and a row index (atom-major,
+    ``3 i + axis``) is the same in every frame. The rows are taken several at
+    a time: the batch is evaluated as ``c`` copies, once, and copy ``j``'s
+    gradient differentiated along its own row, so one second backward gives
+    ``c`` rows -- one pass through the network and one call of each
+    long-range operator, instead of one per row -- and the next ``c`` rows
+    reuse the same first derivative. ``rows_per_pass`` is ``c``, by default
+    as many copies as fit in :data:`ATOMS_PER_PASS` atoms. ``create_graph``
+    keeps the graph so that a loss on the rows reaches the weights.
+    """
+    check_ready(model)
+    nf, nloc = atype.shape[0], atype.shape[1]
+    k = rows.shape[0]
+    copies = rows_per_pass or max(1, ATOMS_PER_PASS // (nf * nloc))
+    copies = min(copies, k)
+    x = _repeated(coord.detach().reshape(nf, nloc, 3), copies).requires_grad_(True)
+    out = []
+    with torch.enable_grad(), kernels_off():
+        energy = total_energy(
+            model,
+            x,
+            _repeated(atype, copies),
+            _repeated(box, copies),
+            _repeated(charge_spin, copies),
+            _repeated(fparam, copies),
+            _repeated(aparam, copies),
+        )
+        (gradient,) = torch.autograd.grad(energy, x, create_graph=True)
+        gradient = gradient.reshape(copies, nf, 3 * nloc)
+        for start in range(0, k, copies):
+            chunk = rows[start : start + copies]
+            n = chunk.shape[0]
+            # Copy j, frame f: its own row r_j; copies past the chunk idle.
+            picked = gradient[:n].gather(2, chunk.reshape(n, 1, 1).expand(n, nf, 1))
+            (row,) = torch.autograd.grad(
+                picked.sum(), x, create_graph=create_graph, retain_graph=True
+            )
+            out.append(row.reshape(copies, nf, 3 * nloc)[:n].transpose(0, 1))
+    return torch.cat(out, dim=1)
+
+
+def full_hessian(
+    model: Any,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Every frame's whole Hessian, ``(nf, 3 nloc, 3 nloc)`` in eV/A^2."""
+    nloc = atype.shape[1]
+    rows = torch.arange(3 * nloc, device=coord.device)
+    return hessian_rows(model, coord, atype, box, rows, **kwargs)

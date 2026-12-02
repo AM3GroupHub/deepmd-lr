@@ -36,6 +36,7 @@ The first runs 25 ps without wrapping and checks forces every 500 steps
 | [born](../tests/test_born.py), [eps_inf](../tests/test_eps_inf.py) | tensor derivatives, sum rules, field forces and screening on each path |
 | [charge_filter](../tests/test_charge_filter.py) | exact zeros, total charge, C³ weights, force gradients and agreement across interfaces |
 | [neutrality_loss](../tests/test_neutrality_loss.py) | `ener_lr` penalty, schedule, gradients, schema and serialization |
+| [hessian](../tests/test_hessian.py) | Hessians against finite differences of the forces on DPA4C and DPA4, with the long-range term (Ewald, PME, clusters, charged frames), the charge filter and ZBL contacts; the long-range chain rule against autograd on the dense isolated sum and against finite differences on Ewald, PME and slabs, rows and weight gradients; training rows reaching the weights; refusals; the row loss, its label flag, every row giving the full error; `dp train` with a Hessian pseudo-head and a restart |
 | [born_loss](../tests/test_born_loss.py) | the Born term of `ener_lr`: value and schedule, no contribution without the label, the label requirement, the factory switching the model's Born tensors on, a student's tensors brought to a teacher's by the term alone (DPA4C and DPA4), `dp train` with labelled and unlabelled systems, also charge-head-only |
 | [zbl](../tests/test_zbl.py), [zbl_gpu](../tests/test_zbl_gpu.py) | a window per pair, the ZBL pair term and the envelope (exact ends, C²), offsets plus ZBL and no charge below a window, finite-difference forces, virial and Born tensors, the list of contacts against the arithmetic over every edge, refusals; the kernel against torch, agreement of compressed, partitioned, level-2 and canonical evaluation, compiled `.pt2` exports read back, download counts |
 | [multipole_term](../tests/test_multipole_term.py) | periodic, slab and isolated multipole energies against independent references; charge-only limit, finite-difference derivatives, double backward, masking and coincident atoms |
@@ -64,7 +65,7 @@ The first runs 25 ps without wrapping and checks forces every 500 steps
 |---|---|
 | [ema_default](../tests/test_ema_default.py) | EMA training defaults |
 | [plugin_registration](../tests/test_plugin_registration.py), [import_order](../tests/test_import_order.py) | entry point, schema and independent module imports |
-| [xyz_to_deepmd](../tests/test_xyz_to_deepmd.py) | dataset conversion |
+| [xyz_to_deepmd](../tests/test_xyz_to_deepmd.py) | dataset conversion, including Hessian labels from an extxyz per-atom array and their reordering by element |
 | [graft_short_range](../tests/test_graft_short_range.py) | checkpoint grafting |
 | [curriculum](../tests/test_curriculum.py) | SR → LR → FT through `dp train` on DPA4C, DPA4 and bridged DPA4: `train_charge_head_only` leaves only the charge head trainable, the LR stage moves no other weight, the FT stage moves all three parts |
 | [calibrate_born](../tests/test_calibrate_born.py) | signed scale fitting and calibration CLI |

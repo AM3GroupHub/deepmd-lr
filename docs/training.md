@@ -180,6 +180,15 @@ the `ener_lr` loss can use them:
   with DFPT.
 - Not with `long_range.charge_filter` (the Born tensor is refused with it).
 
+### Supervising Hessians: `pref_h`
+
+`start_pref_h`/`limit_pref_h` with `hessian_rows` compare a few random rows of
+each frame's Hessian per step with a `hessian.npy` label, a teacher's for
+instance. They are accepted only in the loss of a `same_as` pseudo-head of the
+main branch whose data are the labelled systems, so only those load the
+`(3N)^2` label and pay for the rows. Setup, accuracy and cost:
+[Hessians](hessian.md).
+
 ## What to watch
 
 ```python

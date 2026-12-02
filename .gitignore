@@ -51,6 +51,7 @@ experiments/
 !examples/03-slab/*.xyz
 !examples/06-md_nvalchemi/*.xyz
 !examples/09-fire-swap/*.xyz
+!examples/12-hessian/*.xyz
 
 # Generated example datasets. `type.raw` and `type_map.raw` are not *.npy, so
 # without this an example would ship those two files and nothing else -- the

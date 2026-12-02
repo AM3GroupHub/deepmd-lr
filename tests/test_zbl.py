@@ -960,13 +960,14 @@ class TestRefusals:
         model = get_model(config())
         with pytest.raises(NotImplementedError, match="ZBL"):
             model.forward_lower()
-        with pytest.raises(NotImplementedError, match="ZBL"):
+        # DeePMD-kit's own Hessian: `model.hessian()` is the one with the term.
+        with pytest.raises(NotImplementedError, match="model.hessian"):
             model.enable_hessian()
 
     def test_the_hessian_first_then_the_term(self):
         model = get_model(config(zbl=False))
         model.enable_hessian()
-        with pytest.raises(NotImplementedError, match="ZBL"):
+        with pytest.raises(NotImplementedError, match="model.hessian"):
             model.set_zbl(BLOCK)
 
 
