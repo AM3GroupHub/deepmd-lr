@@ -1,0 +1,494 @@
+# SPDX-License-Identifier: MIT
+"""Hessians of the whole model, and training on a few rows of them.
+
+What is pinned:
+- **The backbones**: DPA4C and DPA4 give exact Hessians on their PyTorch
+  path, checked against finite differences of the forces.
+- **The long-range chain rule**: on the dense isolated sum, which autograd
+  differentiates to any order, the operators give the same rows and the same
+  weight gradient; on Ewald, PME and the slab correction, which stop at
+  second order, the rows match finite differences of the forces and the
+  weight gradient finite differences in the weights.
+- **The model**: the long-range term, the short-contact term, the charge
+  filter, charged frames and clusters are all in the Hessian; rows are rows of
+  the full matrix; the training rows reach the weights; what cannot be exact
+  is refused.
+- **The loss**: the row term, its label flag, every row giving the full
+  Hessian's error, and ``dp train`` with a Hessian pseudo-head.
+"""
+
+import copy
+import json
+import os
+
+import numpy as np
+import pytest
+import torch
+from deepmd.pt_expt.model.get_model import get_model
+from deepmd.pt_expt.utils.env import DEVICE
+
+from deepmd_lr.hessian import (
+    LongRangeHessian,
+    long_range_energy,
+)
+from deepmd_lr.loss import LongRangeEnergyLoss
+from deepmd_lr.lr.term import IsolatedLongRangeEnergy, LongRangeEnergy
+
+from .test_dpa4 import DESCRIPTOR as DPA4_DESCRIPTOR
+from .test_dpa4 import roughened
+from .test_joint_model import DESCRIPTOR, DT, FITTING, LONG_RANGE, frame
+from .test_zbl import BLOCK, contact_frame
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the model runs on GPU"
+)
+
+EWALD = {"method": "ewald", "alpha": 0.4, "k_cutoff": 5.0}
+
+
+def config(
+    descriptor=None,
+    long_range=True,
+    reciprocal=EWALD,
+    zbl=False,
+    charge_filter=None,
+):
+    cfg = {
+        "type": "dp_lr",
+        "type_map": ["O", "H"],
+        "descriptor": copy.deepcopy(descriptor or DESCRIPTOR),
+        "fitting_net": copy.deepcopy(FITTING),
+    }
+    if long_range:
+        cfg["long_range"] = copy.deepcopy(LONG_RANGE)
+        cfg["long_range"]["reciprocal"] = copy.deepcopy(reciprocal)
+        if charge_filter is not None:
+            cfg["long_range"]["charge_filter"] = charge_filter
+    if zbl:
+        cfg["zbl"] = copy.deepcopy(BLOCK)
+    return cfg
+
+
+def build(**kwargs):
+    return roughened(get_model(config(**kwargs)))
+
+
+def fd_hessian(model, coord, atype, box, h=1e-4, **kwargs):
+    """``-dF/dx`` by central differences of the model's own forces."""
+    n = coord.shape[1] * 3
+    out = torch.zeros(n, n, dtype=DT, device=coord.device)
+    for i in range(n):
+        moved = coord.clone().reshape(-1)
+        moved[i] += h
+        plus = model(moved.reshape(coord.shape), atype, box=box, **kwargs)["force"]
+        moved[i] -= 2 * h
+        minus = model(moved.reshape(coord.shape), atype, box=box, **kwargs)["force"]
+        out[i] = -(plus - minus).detach().reshape(-1) / (2 * h)
+    return out
+
+
+def assert_hessian(model, coord, atype, box, rel=1e-6, h=1e-4, **kwargs):
+    hessian = model.hessian(coord, atype, box, **kwargs)[0]
+    reference = fd_hessian(model, coord, atype, box, h=h, **kwargs)
+    scale = float(reference.abs().max())
+    assert scale > 1e-3
+    assert float((hessian - reference).abs().max()) < rel * scale
+    torch.testing.assert_close(hessian, hessian.T, atol=1e-10 * scale, rtol=0)
+
+
+def charged(q: float) -> torch.Tensor:
+    return torch.tensor([[q, 1.0]], dtype=DT, device=DEVICE)
+
+
+def pseudo_head(model, rows: int):
+    """``model`` as the ``same_as`` pseudo-head a Hessian loss trains: the
+    mark ``same_as`` puts on a link, and the rows the loss asks for. The
+    whole route through ``dp train`` is the CLI test at the end."""
+    model._same_as_link = True
+    model.hessian_rows = rows
+    return model
+
+
+# --------------------------------------------------------------------------
+# The backbones.
+# --------------------------------------------------------------------------
+
+
+class TestBackbones:
+    def test_dpa4c(self):
+        assert_hessian(build(), *frame(n_mol=3, box=10.0), rel=1e-6)
+
+    @pytest.mark.parametrize("blocks", [1, 2])
+    def test_dpa4(self, blocks):
+        descriptor = {**copy.deepcopy(DPA4_DESCRIPTOR), "n_blocks": blocks}
+        assert_hessian(build(descriptor=descriptor), *frame(n_mol=3, box=10.0))
+
+    def test_short_range_alone(self):
+        assert_hessian(build(long_range=False), *frame(n_mol=3, box=10.0))
+
+
+# --------------------------------------------------------------------------
+# The long-range chain rule on its own.
+# --------------------------------------------------------------------------
+
+
+def toy_charges(x, weights):
+    """Smooth charges of the positions, with weights to differentiate."""
+    d2 = ((x[:, :, None, :] - x[:, None, :, :]) ** 2).sum(-1)
+    q = (weights * torch.exp(-d2 / 4.0)).sum(-1)
+    return q - q.mean(-1, keepdim=True)
+
+
+def rows_of(energy, x0, index):
+    x = x0.clone().requires_grad_(True)
+    (g,) = torch.autograd.grad(energy(x), x, create_graph=True)
+    g = g.reshape(x0.shape[0], -1)
+    out = [
+        torch.autograd.grad(g[:, r].sum(), x, create_graph=True)[0].reshape(
+            x0.shape[0], -1
+        )
+        for r in index
+    ]
+    return torch.stack(out, 1)
+
+
+class TestLongRangeChainRule:
+    @pytest.fixture
+    def system(self):
+        torch.manual_seed(0)
+        x0 = torch.rand(2, 6, 3, dtype=DT, device=DEVICE) * 6.0 + 1.0
+        weights = (0.3 * torch.randn(6, 6, dtype=DT, device=DEVICE)).requires_grad_()
+        probe = torch.randn(2, 4, 18, dtype=DT, device=DEVICE)
+        return x0, weights, probe, [0, 4, 11, 17]
+
+    def test_it_is_autograd_where_autograd_goes_all_the_way(self, system):
+        x0, weights, probe, index = system
+        term = IsolatedLongRangeEnergy(alpha=0.4, isolated_kernel="dense")
+        lr = LongRangeHessian(term, None, None)
+        plain = rows_of(
+            lambda x: term(x, toy_charges(x, weights), None).sum(), x0, index
+        )
+        chain = rows_of(
+            lambda x: long_range_energy(lr, x, toy_charges(x, weights)), x0, index
+        )
+        torch.testing.assert_close(chain, plain, atol=1e-13, rtol=0)
+        (g_plain,) = torch.autograd.grad((probe * plain).sum(), weights)
+        (g_chain,) = torch.autograd.grad((probe * chain).sum(), weights)
+        torch.testing.assert_close(g_chain, g_plain, atol=1e-10, rtol=0)
+
+    @pytest.mark.parametrize(
+        "settings,rel",
+        [
+            ({"method": "ewald", "k_cutoff": 4.0}, 1e-7),
+            ({"method": "pme", "mesh_dimensions": [24, 24, 24]}, 5e-6),
+            (
+                {
+                    "method": "pme",
+                    "mesh_dimensions": [24, 24, 48],
+                    "slab_correction": True,
+                    "pbc": [True, True, False],
+                },
+                5e-6,
+            ),
+        ],
+        ids=["ewald", "pme", "slab"],
+    )
+    def test_it_matches_differences_where_nvalchemiops_stops(
+        self, system, settings, rel
+    ):
+        x0, weights, probe, index = system
+        box = torch.diag(torch.tensor([9.0, 9.0, 18.0], dtype=DT, device=DEVICE))
+        box = box.expand(2, 3, 3).contiguous()
+        term = LongRangeEnergy(alpha=0.4, **settings)
+        lr = LongRangeHessian(term, box, None)
+
+        def rows(w):
+            return rows_of(
+                lambda x: long_range_energy(lr, x, toy_charges(x, w)), x0, index
+            )
+
+        def force(x):
+            x = x.clone().requires_grad_(True)
+            energy = term(x, toy_charges(x, weights), box).sum()
+            return torch.autograd.grad(energy, x)[0].reshape(2, -1)
+
+        chain, h = rows(weights), 1e-4
+        reference = []
+        for r in index:
+            plus, minus = x0.clone().reshape(2, -1), x0.clone().reshape(2, -1)
+            plus[:, r] += h
+            minus[:, r] -= h
+            reference.append(
+                (force(plus.reshape(x0.shape)) - force(minus.reshape(x0.shape)))
+                / (2 * h)
+            )
+        reference = torch.stack(reference, 1)
+        scale = float(reference.abs().max())
+        assert float((chain - reference).abs().max()) < 10 * rel * scale
+        (gradient,) = torch.autograd.grad((probe * chain).sum(), weights)
+        for i, j in ((0, 1), (3, 5)):
+
+            def loss(step, i=i, j=j):
+                with torch.no_grad():
+                    moved = weights.detach().clone()
+                    moved[i, j] += step
+                return float((probe * rows(moved)).sum())
+
+            e = 1e-5
+            expected = (loss(e) - loss(-e)) / (2 * e)
+            assert float(gradient[i, j]) == pytest.approx(expected, rel=10 * rel)
+
+
+# --------------------------------------------------------------------------
+# The whole model.
+# --------------------------------------------------------------------------
+
+
+class TestModel:
+    def test_pme(self):
+        reciprocal = copy.deepcopy(LONG_RANGE["reciprocal"])
+        model = build(reciprocal=reciprocal)
+        assert_hessian(model, *frame(n_mol=3, box=10.0), rel=5e-6)
+
+    def test_a_charged_frame(self):
+        assert_hessian(
+            build(), *frame(n_mol=3, box=10.0), charge_spin=charged(1.0), rel=1e-6
+        )
+
+    def test_the_charge_filter(self):
+        model = build(charge_filter=[0.02, 0.01])
+        assert_hessian(model, *frame(n_mol=3, box=10.0), rel=1e-6)
+
+    def test_a_cluster(self):
+        model = build(reciprocal={"method": "isolated", "alpha": 0.4})
+        coord, atype, _ = frame(n_mol=3, box=10.0)
+        assert_hessian(model, coord, atype, None, rel=1e-6)
+
+    @pytest.mark.parametrize("long_range", [False, True])
+    def test_the_short_contact_term(self, long_range):
+        """An O-H pair inside its window: a stiff wall, hence the small step."""
+        model = build(long_range=long_range, zbl=True)
+        assert_hessian(model, *contact_frame(), rel=1e-6, h=2e-5)
+
+    def test_rows_are_rows_of_the_matrix(self):
+        model = build()
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        full = model.hessian(coord, atype, box)
+        rows = model.hessian(coord, atype, box, rows=[5, 0, 26])
+        torch.testing.assert_close(rows, full[:, [5, 0, 26]], atol=1e-13, rtol=0)
+
+    def test_training_rows_reach_the_weights(self):
+        """The rows a training step reports are differentiable in every head,
+        and their weight gradient is the finite difference of the rows."""
+        model = pseudo_head(build().train(), 3)
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        out = model(coord, atype, box=box)
+        rows, index = out["hessian_rows"], out["hessian_row_index"]
+        assert rows.shape == (1, 3, 27) and index.shape == (3,)
+        probe = torch.randn_like(rows)
+        (probe * rows).sum().backward()
+        for head in (model.charge_fitting, model.atomic_model.fitting_net):
+            # An output bias shifts the energy, or the charges before the
+            # projection removes any shared shift: no part of the Hessian.
+            grads = [p.grad for p in head.parameters() if p.grad is not None]
+            assert grads and all(torch.isfinite(g).all() for g in grads)
+            assert any(float(g.abs().max()) > 0 for g in grads)
+        parameter = next(model.charge_fitting.parameters())
+        analytic = float(parameter.grad.reshape(-1)[0])
+
+        def loss(step):
+            with torch.no_grad():
+                parameter.reshape(-1)[0] += step
+            try:
+                return float(
+                    (probe * model.hessian(coord, atype, box, rows=index)).sum()
+                )
+            finally:
+                with torch.no_grad():
+                    parameter.reshape(-1)[0] -= step
+
+        e = 1e-5
+        assert analytic == pytest.approx((loss(e) - loss(-e)) / (2 * e), rel=1e-5)
+
+    def test_evaluation_reports_rows_without_a_graph(self):
+        """A validation step reports its rows too, for the loss's display."""
+        model = pseudo_head(build(), 3)
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        out = model(coord, atype, box=box)
+        assert out["hessian_rows"].shape == (1, 3, 27)
+        assert not out["hessian_rows"].requires_grad
+        assert "hessian_rows" not in build()(coord, atype, box=box)
+
+    def test_only_a_pseudo_head_takes_rows(self):
+        """A Hessian loss on the main branch (or any branch that is not a
+        ``same_as`` pseudo-head) is refused at the first step."""
+        model = build().train()
+        model.hessian_rows = 3
+        with pytest.raises(ValueError, match="same_as"):
+            model(*frame(n_mol=3, box=10.0)[:2], box=frame(n_mol=3, box=10.0)[2])
+
+
+class TestRefusals:
+    def test_deepmd_kits_hessian_with_our_terms(self):
+        with pytest.raises(NotImplementedError, match="model.hessian"):
+            build().enable_hessian()
+        with pytest.raises(NotImplementedError, match="model.hessian"):
+            build(long_range=False, zbl=True).enable_hessian()
+
+    def test_inference_kernels_are_switched_off_for_it(self, monkeypatch):
+        """A process with the kernels on (one that compressed a model has
+        ``DP_CUDA_INFER=1`` for good) still gets the exact Hessian, and its
+        switches back afterwards."""
+        model, system = build(), frame(n_mol=3, box=10.0)
+        monkeypatch.delenv("DP_CUDA_INFER", raising=False)
+        reference = model.hessian(*system)
+        monkeypatch.setenv("DP_CUDA_INFER", "1")
+        monkeypatch.setenv("DP_AMP_INFER", "1")
+        torch.testing.assert_close(
+            model.hessian(*system), reference, atol=1e-12, rtol=0
+        )
+        assert os.environ["DP_CUDA_INFER"] == "1"
+        assert os.environ["DP_AMP_INFER"] == "1"
+
+    def test_a_multipole_head(self):
+        cfg = config()
+        cfg["long_range"]["multipole_net"] = {"neuron": [8], "seed": 1, "lmax": 1}
+        model = roughened(get_model(cfg))
+        with pytest.raises(NotImplementedError, match="multipole"):
+            model.hessian(*frame(n_mol=3, box=10.0))
+
+
+# --------------------------------------------------------------------------
+# The loss.
+# --------------------------------------------------------------------------
+
+
+def hessian_loss(**kwargs):
+    # A negligible energy term, which the labels' `find_energy = 0` switches
+    # off: upstream's loss is a plain 0 with every prefactor zero, which its
+    # own `sqrt` then refuses.
+    params = {
+        "starter_learning_rate": 1e-3,
+        "start_pref_e": 1e-12,
+        "limit_pref_e": 1e-12,
+        "start_pref_f": 0.0,
+        "limit_pref_f": 0.0,
+        "start_pref_h": 1.0,
+        "limit_pref_h": 1.0,
+        **kwargs,
+    }
+    return LongRangeEnergyLoss(**params)
+
+
+class TestLoss:
+    @staticmethod
+    def labelled(model, nf=2, found=1.0):
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        coord = torch.cat([coord, coord + 0.05])[:nf]
+        atype, box = atype.expand(nf, -1), box.expand(nf, 3, 3)
+        teacher = model.hessian(coord, atype, box).detach() * 1.1 + 0.01
+        label = {
+            "energy": torch.zeros(nf, 1, dtype=DT, device=DEVICE),
+            "find_energy": 0.0,
+            "force": torch.zeros(nf, 9, 3, dtype=DT, device=DEVICE),
+            "find_force": 0.0,
+            "hessian": teacher.reshape(nf, -1),
+            "find_hessian": found,
+        }
+        return coord, atype, box, label
+
+    def test_the_term_is_the_rows_error(self):
+        model = pseudo_head(build().train(), 4)
+        loss = hessian_loss(hessian_rows=4)
+        coord, atype, box, label = self.labelled(model)
+        out = model(coord, atype, box=box)
+        value, more = loss.call(1e-3, 9, out, label)
+        rows, index = out["hessian_rows"], out["hessian_row_index"]
+        target = label["hessian"].reshape(2, 27, 27)[:, index]
+        expected = float(((rows - target) ** 2).mean())
+        assert float(value) == pytest.approx(expected, rel=1e-12)
+        assert float(more["rmse_h"]) == pytest.approx(expected**0.5, rel=1e-12)
+
+    def test_every_row_is_the_full_hessian_error(self):
+        model = pseudo_head(build().train(), 1000)
+        coord, atype, box, label = self.labelled(model)
+        out = model(coord, atype, box=box)
+        value, _ = hessian_loss(hessian_rows=1000).call(1e-3, 9, out, label)
+        full = model.hessian(coord, atype, box)
+        expected = float(((full - label["hessian"].reshape(2, 27, 27)) ** 2).mean())
+        assert float(value) == pytest.approx(expected, rel=1e-10)
+
+    def test_a_frame_without_the_label_adds_nothing(self):
+        model = pseudo_head(build().train(), 2)
+        coord, atype, box, label = self.labelled(model, found=0.0)
+        value, _ = hessian_loss().call(1e-3, 9, model(coord, atype, box=box), label)
+        assert float(value) == 0.0
+
+    def test_it_round_trips(self):
+        again = LongRangeEnergyLoss.deserialize(
+            hessian_loss(hessian_rows=7).serialize()
+        )
+        assert again.hessian_rows == 7 and again.has_h
+
+
+def test_a_hessian_pseudo_head_trains_through_the_cli(tmp_path):
+    """``dp train`` with the model's own branch on plain data and a ``same_as``
+    pseudo-head on frames that carry a teacher's Hessian: the Hessian term
+    is reported for the pseudo-head, and the run restarts."""
+    from .test_curriculum import dp_train, write_dataset
+
+    plain = write_dataset(tmp_path / "plain")
+    labelled = write_dataset(tmp_path / "hess")
+    teacher = roughened(get_model(config())).to("cpu").eval()
+    coord = np.load(labelled / "set.000/coord.npy")
+    atype = torch.tensor([list(map(int, (labelled / "type.raw").read_text().split()))])
+    box = torch.eye(3, dtype=DT).unsqueeze(0) * 8.0
+    hessians = [
+        teacher.hessian(torch.tensor(c, dtype=DT).reshape(1, -1, 3), atype, box)
+        .detach()
+        .reshape(-1)
+        .numpy()
+        for c in coord
+    ]
+    np.save(labelled / "set.000/hessian.npy", np.stack(hessians))
+
+    descriptor = {**copy.deepcopy(DESCRIPTOR), "precision": "float64"}
+    main = config(descriptor=descriptor)
+    main["type_map"] = "tm"
+    main["descriptor"] = "des"
+    ener = {"type": "ener_lr", "start_pref_e": 1.0, "limit_pref_e": 1.0}
+    cfg = {
+        "model": {
+            "shared_dict": {"tm": ["O", "H"], "des": descriptor},
+            "model_dict": {"main": main, "hess": {"same_as": "main"}},
+        },
+        "learning_rate": {"start_lr": 1e-4, "stop_lr": 1e-5, "decay_steps": 1},
+        "loss_dict": {
+            "main": dict(ener),
+            "hess": {
+                **ener,
+                "start_pref_h": 1.0,
+                "limit_pref_h": 1.0,
+                "hessian_rows": 3,
+            },
+        },
+        "training": {
+            "model_prob": {"main": 0.5, "hess": 0.5},
+            "data_dict": {
+                key: {"training_data": {"systems": [str(path)], "batch_size": 1}}
+                for key, path in (("main", plain), ("hess", labelled))
+            },
+            "numb_steps": 4,
+            "disp_freq": 1,
+            "save_freq": 2,
+            "seed": 1,
+        },
+    }
+    inp = tmp_path / "input.json"
+    inp.write_text(json.dumps(cfg))
+    dp_train(str(inp), cwd=tmp_path)
+    header = (tmp_path / "lcurve.out").read_text().splitlines()[0]
+    assert "rmse_h" in header
+    cfg["training"]["numb_steps"] = 6
+    inp.write_text(json.dumps(cfg))
+    dp_train(str(inp), "--restart", str(tmp_path / "model.ckpt.pt"), cwd=tmp_path)

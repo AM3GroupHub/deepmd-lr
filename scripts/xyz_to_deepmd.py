@@ -30,6 +30,15 @@ What is written, under ``<out>/``::
     set.000/energy.npy (nframes,)          when the frames carry energies
     set.000/force.npy  (nframes, natoms*3) when the frames carry forces
     set.000/box.npy    (nframes, 9)        only when periodic
+    set.000/hessian.npy (nframes, (natoms*3)^2) when the frames carry a
+                       per-atom ``hessian`` array (below)
+
+A Hessian rides in an extxyz file as a per-atom array named ``hessian`` with
+``9 * natoms`` columns: atom ``i``'s three rows of the ``(3N, 3N)`` matrix,
+``d2E / dx_{i,a} dx_{j,b}`` in eV/A^2, columns atom-major (``3 j + b``). In
+an extxyz header that is ``Properties=...:hessian:R:<9N>``; ASE reads it into
+``atoms.arrays["hessian"]``. Sorting atoms by element permutes both of its
+atom axes.
 
 ``type.raw`` indices point into this system's own ``type_map.raw``, not into
 the model's global ``type_map``; DeePMD-kit remaps them at load time. That is
@@ -93,6 +102,10 @@ PERIODIC_TABLE = (
     "Ts", "Og",
 )
 
+#: The per-atom array a Hessian label rides in: atom i's three rows of the
+#: (3N, 3N) matrix, 9N numbers.
+HESSIAN_KEY = "hessian"
+
 
 def load_frames(path, fmt=None, index=":"):
     """Read a trajectory through ASE and return it as a list of Atoms."""
@@ -148,6 +161,13 @@ def sort_frame(atoms):
         results = dict(atoms.calc.results)
     order = np.argsort(atoms.get_chemical_symbols(), kind="stable")
     sorted_atoms = atoms[order]
+    if HESSIAN_KEY in atoms.arrays:
+        # Slicing moved each atom's rows; its columns name atoms too.
+        n = len(atoms)
+        hessian = np.asarray(atoms.arrays[HESSIAN_KEY]).reshape(n, 3, n, 3)
+        sorted_atoms.arrays[HESSIAN_KEY] = (
+            hessian[order][:, :, order, :].reshape(n, 9 * n).copy()
+        )
     for name in (
         "forces",
         "charges",
@@ -309,6 +329,32 @@ def collect(frames, symbols):
     return coord, energy, force, box, periodic
 
 
+def hessian_from(frames):
+    """Every frame's ``(3N, 3N)`` Hessian flattened, ``(nframes, 9 N^2)``, from
+    its per-atom ``hessian`` array; None when no frame carries one."""
+    present = [HESSIAN_KEY in atoms.arrays for atoms in frames]
+    if not any(present):
+        return None
+    if not all(present):
+        raise SystemExit(
+            f"a {HESSIAN_KEY!r} array is present in some frames but not all "
+            f"(frame {present.index(False)} has none). Convert the labelled "
+            "frames separately."
+        )
+    out = []
+    for i, atoms in enumerate(frames):
+        n = len(atoms)
+        hessian = np.asarray(atoms.arrays[HESSIAN_KEY], dtype=np.float64)
+        if hessian.shape != (n, 9 * n):
+            raise SystemExit(
+                f"frame {i}: the {HESSIAN_KEY!r} array is {hessian.shape}, but "
+                f"{n} atoms need ({n}, {9 * n}): each atom's three rows of the "
+                f"({3 * n}, {3 * n}) Hessian"
+            )
+        out.append(hessian.reshape(-1))
+    return np.array(out)
+
+
 def charge_spin_from(frames):
     """Per-frame ``[charge, multiplicity]``, if the frames say anything.
 
@@ -344,7 +390,7 @@ def charge_spin_from(frames):
     return np.array(rows, dtype=np.float64) if interesting else None
 
 
-def write_system(out, indices, arrays, atype, type_map, periodic):
+def write_system(out, indices, arrays, atype, type_map, periodic, hessian=None):
     """Write one split (train or valid) as a DeePMD npy system."""
     coord, energy, force, box, charge_spin = arrays
     require_empty_output(out)
@@ -363,6 +409,8 @@ def write_system(out, indices, arrays, atype, type_map, periodic):
         (out / "nopbc").touch()
     if charge_spin is not None:
         np.save(out / "set.000/charge_spin.npy", charge_spin[indices])
+    if hessian is not None:
+        np.save(out / "set.000/hessian.npy", hessian[indices])
     (out / "type.raw").write_text("\n".join(map(str, atype)) + "\n")
     (out / "type_map.raw").write_text("\n".join(type_map) + "\n")
 
@@ -442,6 +490,7 @@ def convert_one(frames, out, args, label=None):
         frames = pad_vacuum(frames, args.vacuum)
     coord, energy, force, box, periodic = collect(frames, symbols)
     charge_spin = charge_spin_from(frames)
+    hessian = hessian_from(frames)
 
     present = sorted(set(symbols))
     type_map = list(PERIODIC_TABLE) if args.type_map == "full" else present
@@ -455,21 +504,26 @@ def convert_one(frames, out, args, label=None):
         )
     atype = np.array([index[s] for s in symbols], dtype=np.int64)
     arrays = (coord, energy, force, box, charge_spin)
+    common = (arrays, atype, type_map, periodic, hessian)
     if args.no_split or args.valid_fraction <= 0 or len(frames) < 2:
-        write_system(out, np.arange(len(frames)), arrays, atype, type_map, periodic)
+        write_system(out, np.arange(len(frames)), *common)
         splits = {str(out): len(frames)}
     else:
         rng = np.random.default_rng(args.seed)
         order = rng.permutation(len(frames))
         n_valid = max(1, int(round(len(frames) * args.valid_fraction)))
-        write_system(out / "valid", order[:n_valid], arrays, atype, type_map, periodic)
-        write_system(out / "train", order[n_valid:], arrays, atype, type_map, periodic)
+        write_system(out / "valid", order[:n_valid], *common)
+        write_system(out / "train", order[n_valid:], *common)
         splits = {
             str(out / "train"): len(frames) - n_valid,
             str(out / "valid"): n_valid,
         }
 
-    labels = [n for n, v in (("energy", energy), ("force", force)) if v is not None]
+    labels = [
+        n
+        for n, v in (("energy", energy), ("force", force), ("hessian", hessian))
+        if v is not None
+    ]
     if label is None:
         print(f"{args.input} -> {out}", file=sys.stderr)
     else:

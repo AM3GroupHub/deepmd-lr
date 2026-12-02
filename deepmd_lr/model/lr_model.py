@@ -97,6 +97,10 @@ from deepmd_lr.fitting.multipole import (
     equivariant_channels,
     state_source,
 )
+from deepmd_lr.hessian import (
+    hessian_rows,
+    sample_rows,
+)
 from deepmd_lr.lr.multipole import (
     build_term,
     isolated_multipole_term_for,
@@ -156,11 +160,23 @@ _NO_KERNEL = (
 #: contact that only grazes a window's upper edge leaves more than this.
 _ZBL_ON_DATA = 0.99
 
-#: Raised when a Hessian and ZBL meet, from whichever side comes second.
+#: Raised when Hessian rows are asked of a branch that is not a pseudo-head.
+_HESSIAN_ROWS_BRANCH = (
+    "Hessian supervision (`start_pref_h`/`limit_pref_h` in `ener_lr`) is "
+    "accepted only in the loss of a `same_as` pseudo-head of the main branch, "
+    'e.g. `"hess": {"same_as": "main"}` with the Hessian-labelled systems as '
+    "its data: only that branch loads the (3N)^2 label and computes rows "
+    "(docs/hessian.md). This branch is not one"
+)
+
+#: Raised when DeePMD-kit's own Hessian meets a term it would leave out, from
+#: whichever side comes second.
 _NO_HESSIAN = (
-    "the Hessian is not supported with ZBL: DeePMD-kit's Hessian wrapper "
-    "evaluates the atomic model directly, past the graph lower where the "
-    "term is added, so the second derivatives would silently leave it out"
+    "DeePMD-kit's Hessian (`enable_hessian`) evaluates the atomic model "
+    "directly, past where the short-contact (`zbl`) and long-range terms are "
+    "added, so it would silently leave them out. Use `model.hessian(...)` for "
+    "the whole model's Hessian, and the `ener_lr` loss with `start_pref_h` "
+    "and `hessian_rows` to train on Hessians"
 )
 
 
@@ -568,6 +584,11 @@ class LongRangeEnergyModel(EnergyModel):
         #: The contacts of the graph lower now running, for the capture it
         #: runs inside to take along; None outside one and on the torch path.
         self._contacts: Contacts | None = None
+        #: Rows of the Hessian to report per training step, ``hessian_rows``
+        #: and ``hessian_row_index``, for a Hessian loss; 0 for none. Set by
+        #: the ``ener_lr`` loss when it supervises Hessians, never saved, and
+        #: refused on anything but a ``same_as`` pseudo-head.
+        self.hessian_rows = 0
 
     def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
         # The moment table is derived from descriptor weights, not a buffer.
@@ -1645,6 +1666,12 @@ class LongRangeEnergyModel(EnergyModel):
         head reads its output (a second descriptor pass was 18% of the forward
         at 6520 atoms).
         """
+        if box is not None and not bool(box.detach().any()):
+            # DeePMD-kit's data system hands non-periodic (`nopbc`) frames to
+            # training as an all-zero box with `find_box = 0`, and the pt_expt
+            # trainer passes it on. No real cell is all zeros: it means none,
+            # which the short-range model and an `isolated` term both need.
+            box = None
         if self.has_long_range:
             charge_spin = resolve_charge_spin(self, charge_spin, atype.shape[0], coord)
         elif self._compressed_charge_spin is not None:
@@ -1674,16 +1701,81 @@ class LongRangeEnergyModel(EnergyModel):
                 **kwargs,
             )
         if not self.has_long_range:
-            return short_range
-        long_range = self._long_range(
+            out = short_range
+        else:
+            long_range = self._long_range(
+                coord,
+                atype,
+                box,
+                charge_spin,
+                do_atomic_virial,
+                shared=self._usable(captured),
+            )
+            out = self._combine(short_range, long_range)
+        if self.hessian_rows > 0:
+            # A Hessian loss: k rows of every frame's Hessian, one index set
+            # for the batch; differentiable in the weights in training, and
+            # reported in evaluation too, for the loss's validation rows.
+            # Only a pseudo-head computes them: its data alone carry labels.
+            if not self._same_as_link:
+                raise ValueError(_HESSIAN_ROWS_BRANCH)
+            rows = sample_rows(3 * atype.shape[1], self.hessian_rows, coord.device)
+            out = dict(out)
+            out["hessian_rows"] = hessian_rows(
+                self,
+                coord,
+                atype,
+                box,
+                rows,
+                charge_spin=charge_spin,
+                fparam=fparam,
+                aparam=aparam,
+                create_graph=self.training,
+            )
+            out["hessian_row_index"] = rows
+        return out
+
+    def hessian(
+        self,
+        coord: torch.Tensor,
+        atype: torch.Tensor,
+        box: torch.Tensor | None = None,
+        charge_spin: Any = None,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        rows: Any = None,
+    ) -> torch.Tensor:
+        """The Hessian of the total energy in the positions, in eV/A^2: the
+        short-range model, the short-contact term and the long-range term.
+
+        ``(nf, 3 nloc, 3 nloc)``, atom-major (``3 i + axis``), or only the
+        ``rows`` given, ``(nf, k, 3 nloc)``. Exact: autograd through the
+        network and the long-range term by the chain rule of
+        :mod:`deepmd_lr.hessian`. Differentiable in the weights in training
+        mode. Refused on a compressed model and with inference kernels on.
+        """
+        nf, nloc = atype.shape[0], atype.shape[1]
+        coord = coord.reshape(nf, nloc, 3)
+        if box is not None:
+            box = box.reshape(nf, 3, 3)
+            if not bool(box.detach().any()):
+                box = None  # DeePMD-kit's no-cell frame, as in `forward`
+        if self.has_long_range:
+            charge_spin = resolve_charge_spin(self, charge_spin, nf, coord)
+        if rows is None:
+            rows = torch.arange(3 * nloc, device=coord.device)
+        rows = torch.as_tensor(rows, device=coord.device).reshape(-1)
+        return hessian_rows(
+            self,
             coord,
             atype,
             box,
-            charge_spin,
-            do_atomic_virial,
-            shared=self._usable(captured),
+            rows,
+            charge_spin=charge_spin,
+            fparam=fparam,
+            aparam=aparam,
+            create_graph=self.training,
         )
-        return self._combine(short_range, long_range)
 
     @staticmethod
     def _combine(
@@ -2179,9 +2271,12 @@ class LongRangeEnergyModel(EnergyModel):
         )
 
     def enable_hessian(self) -> None:
-        """Refuse the Hessian with ZBL: DeePMD-kit's Hessian wrapper calls
-        the atomic model directly, past the lower where the term is added."""
-        if self.zbl is not None:
+        """Refuse DeePMD-kit's Hessian where it would be incomplete: its
+        wrapper calls the atomic model directly, past the lower where the
+        short-contact term is added and the forward where the long-range one
+        is. :meth:`hessian` and the ``ener_lr`` loss's ``hessian_rows`` give
+        the whole model's."""
+        if self.zbl is not None or self.has_long_range:
             raise NotImplementedError(_NO_HESSIAN)
         super().enable_hessian()
 

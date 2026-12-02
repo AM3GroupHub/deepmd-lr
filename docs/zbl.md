@@ -259,7 +259,7 @@ Each of these would silently leave the term out, or meet it half way:
 | | why |
 |---|---|
 | the dense (neighbour-list) lower, `forward_lower` | the term is evaluated on the graph lowers, which are what `dp freeze` and a compressed export trace for this model |
-| a Hessian | DeePMD-kit's Hessian wrapper evaluates the atomic model directly |
+| DeePMD-kit's own Hessian, `enable_hessian()` | its wrapper evaluates the atomic model directly; `model.hessian()` and the `hessian_rows` loss include the term ([Hessians](hessian.md)) |
 | `use_srtab`, atom or pair exclusions, a descriptor other than DPA4C | not supported with the term; DPA4 has [its own](dpa4.md#short-contacts) |
 | `charge_same_as` branches with different `zbl` blocks | one charge head has one envelope |
 

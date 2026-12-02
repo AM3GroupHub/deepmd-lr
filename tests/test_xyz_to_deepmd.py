@@ -317,3 +317,73 @@ class TestPeriodicTableDefault:
             named.append([table[int(i)] for i in
                           (system / "type.raw").read_text().split()])
         assert named[0] == named[1] == ["H", "O", "H"]
+
+
+def with_hessian(atoms, seed=0):
+    """``atoms`` carrying a symmetric Hessian as the per-atom extxyz array:
+    each atom's three rows of the (3N, 3N) matrix."""
+    rng = np.random.default_rng(seed)
+    n = len(atoms)
+    matrix = rng.normal(size=(3 * n, 3 * n))
+    matrix = matrix + matrix.T
+    atoms.arrays[x2d.HESSIAN_KEY] = matrix.reshape(n, 9 * n)
+    return atoms, matrix
+
+
+class TestHessian:
+    def convert(self, tmp_path, monkeypatch, frames, *flags):
+        monkeypatch.setattr(x2d, "load_frames", lambda *args: frames)
+        out = tmp_path / "data"
+        monkeypatch.setattr(
+            "sys.argv", ["xyz_to_deepmd", "unused.xyz", "-o", str(out), *flags]
+        )
+        x2d.main()
+        return out
+
+    def test_it_becomes_hessian_npy_through_an_extxyz_file(self, tmp_path):
+        """Written by ASE as a `hessian:R:<9N>` property, read back, converted:
+        one flattened (3N, 3N) matrix per frame."""
+        from ase.io import write
+
+        pairs = [with_hessian(molecule("H2O", seed=s), seed=s) for s in range(3)]
+        path = tmp_path / "frames.xyz"
+        write(path, [a for a, _ in pairs], format="extxyz")
+        frames = x2d.load_frames(str(path))
+        out = tmp_path / "data"
+        x2d.convert_one(
+            frames,
+            out,
+            SimpleNamespace(
+                input=str(path),
+                vacuum=None,
+                type_map="present",
+                no_split=True,
+                valid_fraction=0.0,
+            ),
+        )
+        saved = np.load(out / "set.000/hessian.npy")
+        assert saved.shape == (3, 81)
+        # ASE writes extxyz floats with eight decimals.
+        for row, (_, matrix) in zip(saved, pairs, strict=True):
+            np.testing.assert_allclose(row.reshape(9, 9), matrix, atol=1e-8, rtol=0)
+
+    def test_sorting_by_element_permutes_both_atom_axes(self, tmp_path, monkeypatch):
+        atoms, matrix = with_hessian(molecule("OHH"))
+        out = self.convert(
+            tmp_path, monkeypatch, [atoms], "--split-by-composition", "--no-split"
+        )
+        order = np.argsort(atoms.get_chemical_symbols(), kind="stable")
+        expected = matrix.reshape(3, 3, 3, 3)[order][:, :, order, :].reshape(9, 9)
+        saved = np.load(out / "H2O1/set.000/hessian.npy")
+        np.testing.assert_array_equal(saved.reshape(9, 9), expected)
+
+    def test_a_hessian_on_some_frames_only_is_refused(self, tmp_path, monkeypatch):
+        frames = [with_hessian(molecule("H2O"))[0], molecule("H2O", seed=1)]
+        with pytest.raises(SystemExit, match="some frames but not all"):
+            self.convert(tmp_path, monkeypatch, frames, "--no-split")
+
+    def test_a_hessian_of_the_wrong_size_is_refused(self, tmp_path, monkeypatch):
+        atoms = molecule("H2O")
+        atoms.arrays[x2d.HESSIAN_KEY] = np.zeros((3, 9))
+        with pytest.raises(SystemExit, match=r"\(3, 27\)"):
+            self.convert(tmp_path, monkeypatch, [atoms], "--no-split")

@@ -542,4 +542,14 @@ def ener_lr_loss_args() -> list[Argument]:
                  doc="The factor from the model's Born tensors to the labels', "
                  "sqrt(eps_inf): the Born term compares bec_scale * Z_model "
                  "with the label. A setting, not fitted."),
+        Argument("hessian_rows", int, optional=True, default=4,
+                 doc="With `start_pref_h`/`limit_pref_h`: how many rows of each "
+                 "frame's Hessian the term compares with the `hessian` label "
+                 "(hessian.npy, (3N, 3N) per frame in eV/A^2) per step, drawn "
+                 "at random afresh every step. Each row costs one more "
+                 "backward pass; at least 3N supervises every row. The "
+                 "Hessian prefactors are accepted only in the loss of a "
+                 "`same_as` pseudo-head of the main branch, whose data are "
+                 "the Hessian-labelled systems; elsewhere training refuses "
+                 "at the first step."),
     ]

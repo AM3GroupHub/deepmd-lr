@@ -1,0 +1,106 @@
+{
+  "_comment": [
+    "Distil a teacher's Hessians: `main` trains on periodic water (energies",
+    "and forces), `hess` IS the same model (`same_as`) on water clusters that",
+    "also carry the teacher's Hessian, with the Hessian term in its loss.",
+    "Only `hess` loads the (3N)^2 label and pays for Hessian rows; Hessian",
+    "prefactors anywhere else are refused. Labels: MACE-MH-1 (make_data.py)."
+  ],
+  "model": {
+    "shared_dict": {
+      "type_map_all": ["O", "H"],
+      "backbone": {
+        "_comment": "float64: Hessians are second derivatives (docs/hessian.md).",
+        "type": "dpa4c",
+        "rcut": 6.0,
+        "channels": 16,
+        "lmax": 2,
+        "basis_type": "bessel",
+        "n_radial": 8,
+        "radial_modes": 2,
+        "precision": "float64",
+        "seed": 1
+      }
+    },
+    "model_dict": {
+      "main": {
+        "type": "dp_lr",
+        "type_map": "type_map_all",
+        "descriptor": "backbone",
+        "fitting_net": {
+          "neuron": [64, 64, 64],
+          "activation_function": "silu",
+          "precision": "float64",
+          "seed": 1
+        },
+        "long_range": {
+          "charge_net": {
+            "neuron": [32, 32],
+            "activation_function": "silu",
+            "precision": "float64",
+            "seed": 2
+          },
+          "reciprocal": {"method": "pme", "alpha": 0.4, "mesh_spacing": 1.0}
+        }
+      },
+      "hess": {
+        "_comment": [
+          "The main model, on clusters: no cell, so the isolated sum at the",
+          "main branch's alpha."
+        ],
+        "same_as": "main",
+        "long_range": {"reciprocal": {"method": "isolated", "alpha": 0.4}}
+      }
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 1e-3,
+    "stop_lr": 1e-5,
+    "decay_steps": 100
+  },
+  "loss_dict": {
+    "main": {
+      "type": "ener_lr",
+      "start_pref_e": 0.02,
+      "limit_pref_e": 1.0,
+      "start_pref_f": 1000.0,
+      "limit_pref_f": 1.0,
+      "start_pref_qn": 100.0,
+      "limit_pref_qn": 100.0
+    },
+    "hess": {
+      "_comment": [
+        "Four random rows of each cluster's Hessian per step, against the",
+        "teacher's. Hessian elements are eV/A^2: watch rmse_h beside rmse_f."
+      ],
+      "type": "ener_lr",
+      "start_pref_e": 0.02,
+      "limit_pref_e": 1.0,
+      "start_pref_f": 1000.0,
+      "limit_pref_f": 1.0,
+      "start_pref_qn": 100.0,
+      "limit_pref_qn": 100.0,
+      "start_pref_h": 10.0,
+      "limit_pref_h": 1.0,
+      "hessian_rows": 4
+    }
+  },
+  "training": {
+    "model_prob": {"main": 0.8, "hess": 0.2},
+    "data_dict": {
+      "main": {
+        "training_data": {"systems": ["data/main/train"], "batch_size": 1},
+        "validation_data": {"systems": ["data/main/valid"], "batch_size": 1}
+      },
+      "hess": {
+        "training_data": {"systems": ["data/hessian/train"], "batch_size": 1},
+        "validation_data": {"systems": ["data/hessian/valid"], "batch_size": 1}
+      }
+    },
+    "numb_steps": 2000,
+    "disp_freq": 100,
+    "save_freq": 1000,
+    "seed": 1
+  }
+}
