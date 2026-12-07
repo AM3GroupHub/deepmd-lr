@@ -47,3 +47,27 @@ charge-response backward runs through the fused kernel too. Against the
 uncompressed model on 50 water frames the tabulation error is 1e-5 eV/Å in
 force and 1e-7 e in charge and Born tensors, three orders below the model's
 error against DFT; stride 0.002 Å gains nothing over the default 0.01.
+
+### One backward for a compressed long-range model
+
+The table above took two backward passes through the descriptor in every
+step: DeePMD-kit's lower differentiated the short-range energy, and the
+charge-response force went through the descriptor again, then onto the nodes
+through the list's float64 pair vectors with two `index_add_` over the whole
+edge axis. The MD evaluator now differentiates `sum_i E_i + sum_j dE/dq_j
+raw_j` once per partition, stops at the float32 edge vectors, as DeePMD-kit's
+own lower does, and lets DeePMD-kit's `edge_energy_deriv` scatter that
+gradient into forces and the virial (`evaluator.merge_backward`, on by
+default; two passes remain when Born tensors are computed).
+
+GB10, the water model of `experiments/water`, compressed, NVE at 0.5 fs, one
+device, ms per step:
+
+| atoms | short-range | long-range, two backwards | long-range, one | peak GiB |
+|---:|---:|---:|---:|---|
+| 12,288 | 4.7 | 12.3 | **8.2** | 0.27 → 0.20 |
+| 98,304 | 35.5 | 60.1 | **40.2** | 2.01 → 1.46 |
+| 786,432 | 243 | 458 | **306** | 15.9 → 11.5 |
+
+The forces are those of the two passes to float32 round-off (3e-6 eV/Å at
+most on these boxes, at 1, 2 and 4 partitions).

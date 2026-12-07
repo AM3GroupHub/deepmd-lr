@@ -115,6 +115,12 @@ class _Launched(NamedTuple):
     #: excluded types; the envelope weighs them after the gather.
     dipole: torch.Tensor | None = None
     quadrupole: torch.Tensor | None = None
+    #: The one merged backward of this partition stops at its graph's
+    #: float32 ``edge_vec`` leaf, and DeePMD-kit's edge scatter turns that
+    #: gradient into node forces and the virial (a compressed model, see
+    #: :func:`_scatters_from_edges`). ``node_coord`` and ``eps`` are then
+    #: not part of the autograd graph.
+    on_edges: bool = False
 
 
 @dataclass
@@ -721,17 +727,38 @@ def _merges_backward(model) -> bool:
     autograd one, the partition can keep the atomic energies attached instead
     and differentiate ``sum_i E_i + sum_j dE/dq_j raw_j`` once.
 
-    Not where the lower is something else: a compressed descriptor and
-    ``DP_CUDA_INFER >= 2`` emit the force from fused operators, and a ``zbl``
-    block adds its own terms around the lower.
+    A compressed DPA4C merges as well. Its lower at ``DP_CUDA_INFER = 1`` is
+    the same two steps, the atomic graph and one backward onto the edge
+    vectors, with the descriptor and the fitting as operators that carry
+    their own backward; :func:`_scatters_from_edges` says how its force is
+    then assembled.
+
+    Not where the lower is something else: ``DP_CUDA_INFER >= 2`` emits the
+    force from a fused operator, and a ``zbl`` block adds its own terms around
+    the lower.
     """
     return (
         model.has_long_range
         and not model.training
-        and not _is_compressed(model)
         and model.zbl is None
         and cuda_infer_level() < 2
     )
+
+
+def _scatters_from_edges(model) -> bool:
+    """Whether a merged backward ends at the edge vectors instead of the node
+    coordinates, with DeePMD-kit's ``edge_energy_deriv`` assembling the force.
+
+    For a compressed model: its graph carries the CSR views that DeePMD-kit's
+    fused edge scatter walks, and its kernels read the list's float32 vectors.
+    Ending the backward on those vectors, as DeePMD-kit's own lower does, is
+    one descriptor backward for both forces and the scatter that the
+    short-range force used anyway. The route through the node coordinates
+    instead needs the list's float64 vectors and two ``index_add_`` over the
+    whole edge axis in float64 (11 ms of an 83 ms step at 135k water atoms on
+    a GB10, where the edge scatter takes 3.7).
+    """
+    return _is_compressed(model)
 
 
 def _launch(run: _Run, charge_spin) -> list[_Launched]:
@@ -760,8 +787,13 @@ def _launch_one(run: _Run, part: Partition, device, charge_spin) -> _Launched:
         condition = _condition_on(local, charge_spin, device, dtype)
         # One strain leaf per partition: a leaf lives on one device, and the
         # virial is a sum of contributions, so summed gradients are the same.
+        # A merged backward of a compressed model stops at the edge vectors:
+        # no differentiable path to the coordinates, no strain leaf (the edge
+        # scatter returns the virial), and the list's float32 vectors as the
+        # leaf DeePMD-kit's own lower would have made of them.
+        on_edges = run.merged and _scatters_from_edges(local)
         eps = strain = None
-        if run.compute_virial:
+        if run.compute_virial and not on_edges:
             eps, strain = _symmetric_strain(dtype, device)
         graph, node_type, node_coord = partition_graph(
             part,
@@ -770,10 +802,12 @@ def _launch_one(run: _Run, part: Partition, device, charge_spin) -> _Launched:
             run.rcut,
             device,
             dtype,
-            requires_grad=run.long_range,
+            requires_grad=run.long_range and not on_edges,
             strain=strain,
             with_csr=_is_compressed(local),
         )
+        if on_edges:
+            graph.edge_vec = graph.edge_vec.detach().requires_grad_(True)
         n_node, n_local = part.counts_on(device)
         # The model's own capture context records the backbone output the
         # charge head reuses, and it is what permits the graph lower -- a
@@ -836,6 +870,7 @@ def _launch_one(run: _Run, part: Partition, device, charge_spin) -> _Launched:
             contacts,
             dipole,
             quadrupole,
+            on_edges,
         )
 
 
@@ -1167,7 +1202,10 @@ def _charge_response_force(
                 # hangs off this partition's own `edge_vec`, so one stage.
                 energy = item.out["energy"].reshape(-1)[: part.n_owned]
                 total = energy.sum(dtype=torch.float64) + response
-                grads = torch.autograd.grad(total, targets)
+                if item.on_edges:
+                    grads = _edge_scatter(total, item, run.compute_virial)
+                else:
+                    grads = torch.autograd.grad(total, targets)
             elif cap is None:
                 grads = torch.autograd.grad(response, targets)
             else:
@@ -1201,7 +1239,7 @@ def _charge_response_force(
                 grads = torch.autograd.grad(
                     (graph.edge_vec * g_e.detach()).sum(), targets
                 )
-            gradients.append((part, grads[0], grads[1] if eps is not None else None))
+            gradients.append((part, grads[0], grads[1] if len(grads) > 1 else None))
 
     for part, gradient, grad_eps in gradients:
         force.index_add_(
@@ -1212,6 +1250,36 @@ def _charge_response_force(
         if run.compute_virial:
             virial -= grad_eps.reshape(3, 3).detach().to(home, dtype)
     return force, virial
+
+
+def _edge_scatter(total: torch.Tensor, item: _Launched, compute_virial: bool) -> tuple:
+    """The gradient of ``total`` with respect to one partition's nodes, and to
+    the strain when the virial is wanted, by DeePMD-kit's own
+    ``edge_energy_deriv``: one backward onto the graph's ``edge_vec`` leaf,
+    then its edge scatter over the CSR views (the fused operator at
+    ``DP_CUDA_INFER >= 1``). It returns the force and the virial; both are
+    minus the gradients the caller accumulates.
+    """
+    from deepmd.pt_expt.model.edge_transform_output import (
+        edge_energy_deriv,
+    )
+
+    graph = item.graph
+    force, _, virial = edge_energy_deriv(
+        total,
+        graph.edge_vec,
+        graph.edge_index,
+        graph.edge_mask,
+        graph.n_node,
+        graph.destination_order,
+        graph.destination_row_ptr,
+        graph.source_order,
+        graph.source_row_ptr,
+        node_capacity=item.part.n_node,
+    )
+    if compute_virial:
+        return -force, -virial.reshape(3, 3)
+    return (-force,)
 
 
 def _long_range_global(

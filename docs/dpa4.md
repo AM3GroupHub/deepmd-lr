@@ -159,9 +159,11 @@ default). Same system, same shared GPU:
 The total force and virial are those of the two passes to round-off; the
 charge response is no longer reported on its own
 (`results["force_charge_response"]`), so set `evaluator.merge_backward =
-False` to see it. Two passes remain where DeePMD-kit's lower is not the plain
-autograd one (a compressed DPA4C, `DP_CUDA_INFER >= 2`, a `zbl` block) and
-when Born tensors are computed.
+False` to see it. A compressed DPA4C merges them too, with the backward
+ending at the edge vectors
+([cost](cost.md#one-backward-for-a-compressed-long-range-model)). Two passes
+remain at `DP_CUDA_INFER >= 2`, with a `zbl` block, and when Born tensors are
+computed.
 
 `DP_AMP_INFER=1` (bf16 in the blocks) is not recommended: it moved the forces
 of that model by 0.0017 eV/Å on average and 0.008 at most, a quarter of the

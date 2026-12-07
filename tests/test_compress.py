@@ -402,6 +402,96 @@ class TestKernel:
         with pytest.raises(RuntimeError, match="cannot re-enter training"):
             packed.train()
 
+    @pytest.mark.parametrize("n", [1, 2, 4])
+    def test_one_merged_backward_is_the_two_separate_ones(self, n):
+        """A compressed model takes both forces from one backward per
+        partition as well, stopped at the edge vectors and scattered by
+        DeePMD-kit's ``edge_energy_deriv``: the totals of the two passes to
+        float32 round-off, with the response no longer reported apart."""
+        from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
+
+        model = build32()
+        model.enable_compression()
+        coord, atype, cell = (t[0].cpu().numpy() for t in frame(n_mol=40, box=16.0))
+        out = {
+            merged: to_numpy(
+                evaluate_partitioned(
+                    model,
+                    coord,
+                    atype,
+                    cell,
+                    n_partitions=n,
+                    devices=[DEVICE] * n,
+                    compute_virial=True,
+                    merge_backward=merged,
+                )
+            )
+            for merged in (False, True)
+        }
+        assert "force_charge_response" in out[False]
+        assert "force_charge_response" not in out[True]
+        assert "virial_charge_response" not in out[True]
+        assert np.abs(out[False]["force_charge_response"]).max() > 1e-3
+        # 1e-8, 1e-6 and 4e-6 measured: summation order in float32.
+        for key, ceiling in (("energy", 1e-6), ("charge", 1e-6), ("force", 2e-5),
+                             ("virial", 2e-4)):
+            difference = np.abs(out[True][key] - out[False][key]).max()
+            assert difference < ceiling, (n, key, difference)
+
+    def test_the_merged_backward_stops_at_the_edge_vectors(self, monkeypatch):
+        """What makes it cheaper than the route through the coordinates: no
+        float64 pair vectors, no differentiable path to the nodes, and one
+        descriptor backward instead of two."""
+        from torch.profiler import ProfilerActivity, profile
+
+        from deepmd_lr.nvalchemi import evaluate_partitioned
+
+        model = build32()
+        model.enable_compression()
+        coord, atype, cell = (t[0].cpu().numpy() for t in frame(n_mol=40, box=16.0))
+        seen = []
+        original = DRV._launch_one
+
+        def spy(run, part, device, charge_spin):
+            item = original(run, part, device, charge_spin)
+            seen.append(item)
+            return item
+
+        monkeypatch.setattr(DRV, "_launch_one", spy)
+        for merged, n_backward in ((True, 1), (False, 2)):
+            seen.clear()
+            with profile(activities=[ProfilerActivity.CPU]) as prof:
+                evaluate_partitioned(
+                    model, coord, atype, cell, devices=[DEVICE], merge_backward=merged
+                )
+            (item,) = seen
+            assert item.on_edges is merged
+            assert item.graph.edge_vec.dtype == torch.float32
+            assert item.node_coord.requires_grad is not merged
+            backwards = sum(
+                event.count
+                for event in prof.key_averages()
+                if event.key == "deepmd::dpa4c_graph_compress_backward"
+            )
+            assert backwards == n_backward, (merged, backwards)
+
+    def test_the_born_tensor_keeps_the_separate_backwards(self):
+        from deepmd_lr.nvalchemi import evaluate_partitioned
+
+        model = build32()
+        model.enable_compression()
+        coord, atype, cell = (t[0].cpu().numpy() for t in frame(n_mol=40, box=16.0))
+        out = evaluate_partitioned(
+            model,
+            coord,
+            atype,
+            cell,
+            devices=[DEVICE],
+            compute_born=True,
+            merge_backward=True,
+        )
+        assert "force_charge_response" in out and "born_charge" in out
+
     @pytest.mark.parametrize("stride", [0.01, 0.002])
     def test_compressed_matches_uncompressed(self, stride):
         """Same weights, both at level 1; the gap is the tabulation error."""
