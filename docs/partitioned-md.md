@@ -388,6 +388,23 @@ cell the rebuild criterion is `2·max displacement > skin`.
 `repartition_every=1` forces a rebuild each step; it changes timing, never
 results, and a test asserts exactly that.
 
+A rebuild is a host step. The atoms are folded into the cell and cut into
+blocks of equal count, and a block's ghosts are the periodic images within
+the halo of one of its atoms. The images are never laid out: a block's
+candidates are picked per lattice shift from the atoms' own fractional
+coordinates, and a tree over the block's atoms keeps those in range. Water at
+the auto skin, 1,956,864 atoms, on the GB10's CPU:
+
+| partitions | skin (Å) | nodes per atom | re-partition (s) | with the images laid out (s) |
+|---|---:|---:|---:|---:|
+| 2 | 8.45 | 1.45 | 0.83 | 4.99 |
+| 4 | 7.01 | 1.50 | 0.99 | 5.85 |
+| 8 | 5.47 | 1.57 | 1.24 | 8.83 |
+
+The step that rebuilds also uploads the new index arrays and sizes new
+neighbour lists: at 393,216 atoms on four partitions it took 0.36 s longer
+than a step that does not, 0.15 s of it the re-partition.
+
 **Cell deformation also counts toward the bound.** Every node is an atom's folded
 position `f_i = r_i − n_i H` plus a lattice shift `S H`, with `n_i` and `S`
 kept as integers. `set_cell` re-expresses the shifts in the new cell, and the
@@ -510,16 +527,31 @@ below which the halo is not what is filling the device.
 ### The launch phase is single-threaded
 
 One host thread queues the partitions in order, avoiding races in lazy
-library initialisation; device work can overlap across GPUs. Two details
-are required for correctness and performance:
+library initialisation; device work can overlap across GPUs. Whether it does
+is decided by the order in which the work is queued:
 
 - **`_current_device` around each partition.** The compressed operator binds
   the *current* device rather than its arguments' device: without this, a
   compressed model whose buffers sit on `cuda:1` returns forces wrong by
   5 eV/Å while `cuda:0` is current.
-- **One coordinate copy per device, taken before the loop.** Every partition
-  on a device gathers its own rows from it, one upload per device instead of
-  one per partition.
+- **Every search before any forward.** Queuing a model's forward takes the
+  host a few milliseconds, a neighbour search a fraction of one. With every
+  search queued first, each device builds its list while the host queues the
+  forwards of the devices before it; queued one whole partition at a time,
+  the last device waited for all the others.
+- **What leaves the gather device leaves before that device is given work.**
+  A cross-device copy runs on the *source* device's stream, behind whatever
+  is already queued there, and the gather device also runs the first
+  partition. So every partition's coordinates are sent before any forward is
+  queued, and its rows of `dE/dq` (with a short-contact envelope or a
+  multipole head, of `dE/dw` and the moments' derivatives too) before any
+  backward. Taken inside the loop, the rows for every later partition queued
+  behind the first partition's backward, and the backward of two devices took
+  as long as that of one.
+- **A partition is sent its own rows.** Its owned atoms and ghosts, gathered
+  on the gather device: at 1,956,864 atoms on four devices that is 0.38 of
+  the system per device where it was all of it. A partition on the gather
+  device is sent nothing.
 
 ## What the driver returns
 

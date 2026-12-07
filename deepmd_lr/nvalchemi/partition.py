@@ -209,8 +209,9 @@ class Partition:
         """This partition's index tensors on ``device``, built once and cached.
 
         ``owned`` and ``ghost`` are global atom indices, ``ids`` their
-        concatenation in node order, ``shift`` and ``owned_shift`` the ghosts'
-        and the owned atoms' Cartesian offsets.
+        concatenation in node order, ``node_shift`` every node's Cartesian
+        offset in that order, and ``owned_shift`` and ``shift`` its two parts
+        (the owned atoms' and the ghosts'), as views of it.
         The partitioning is reused across many steps, so uploading these
         every step would be the kind of per-step host traffic the device
         gather exists to remove.
@@ -227,18 +228,25 @@ class Partition:
         on_device = self._device_cell is not None
         ids = torch.as_tensor(self.global_ids(), dtype=torch.int64, device=dev)
         v = {"ids": ids, "owned": ids[: self.n_owned], "ghost": ids[self.n_owned :]}
-        for name, shift in (
-            ("shift", self.ghost_shift), ("owned_shift", self.owned_shift)
-        ):
-            v[name] = (
-                torch.empty((len(shift), 3), dtype=dtype, device=dev)
-                if on_device
-                else torch.as_tensor(
-                    np.asarray(shift, dtype=np.float64).reshape(-1, 3),
-                    dtype=dtype,
-                    device=dev,
-                )
+        # One array for the offsets of every node, so that a node set is one
+        # gather and one add. Its two halves are views: `set_cell` writes the
+        # new offsets through them, in place.
+        if on_device:
+            node_shift = torch.empty((self.n_node, 3), dtype=dtype, device=dev)
+        else:
+            node_shift = torch.as_tensor(
+                np.concatenate(
+                    [
+                        np.asarray(self.owned_shift, dtype=np.float64).reshape(-1, 3),
+                        np.asarray(self.ghost_shift, dtype=np.float64).reshape(-1, 3),
+                    ]
+                ),
+                dtype=dtype,
+                device=dev,
             )
+        v["node_shift"] = node_shift
+        v["owned_shift"] = node_shift[: self.n_owned]
+        v["shift"] = node_shift[self.n_owned :]
         if self.ghost_image is not None and self.owned_image is not None:
             for name, image in (
                 ("ghost_image", self.ghost_image),
@@ -590,7 +598,7 @@ def partition_system(
         raise ValueError(f"margin must be >= 0, got {margin}")
     reach = hops * rcut + margin
     owner = _assign_owners(frac, cell, reach, n_partitions, pbc)
-    halo = _HaloImages(coord, cell, inverse, pbc, reach + skin)
+    halo = _HaloImages(coord, frac, cell, pbc, reach + skin)
     # The ghosts that need their own incoming edges: those whose state is
     # read (one cutoff less than the reach), or with a gate every sender.
     one_hop = hops == 1 and margin == 0.0
@@ -599,14 +607,15 @@ def partition_system(
     for p in range(n_partitions):
         owned = np.flatnonzero(owner == p)
         ghosts, n_inner = halo.ghosts_of(owned, frac[owned], inner=inner)
+        ghost = ghosts % n_atoms
         # Relative to the coordinates handed in, not the folded ones, and as
         # integer lattice vectors, so a deformed cell can re-express them.
-        ghost_image = halo.shifts[ghosts // n_atoms] - image[halo.atom[ghosts]]
+        ghost_image = halo.shifts[ghosts // n_atoms] - image[ghost]
         owned_image = -image[owned]
         partitions.append(
             Partition(
                 owned=owned,
-                ghost=halo.atom[ghosts],
+                ghost=ghost,
                 ghost_shift=ghost_image @ cell,
                 owned_shift=owned_image @ cell,
                 ghost_image=ghost_image,
@@ -689,28 +698,69 @@ class _HaloImages:
 
     A single partition needs them too: it owns every atom, but its subgraph
     is built non-periodically, so its ghosts are the only interactions across
-    the boundary. Image ``i`` is atom ``atom[i] = i % N`` under lattice shift
+    the boundary. Image ``i`` is atom ``i % N`` under lattice shift
     ``shifts[i // N]``.
+
+    The images are never laid out. At 1,956,864 atoms the 27 copies of every
+    atom, and the test of each against one partition's box, were 4.2 s of a
+    5.8 s re-partition; a partition's candidates are picked per lattice shift
+    from the atoms' own fractional coordinates instead.
     """
 
-    def __init__(self, coord, cell, inverse, pbc, halo: float):
-        n_atoms = len(coord)
+    def __init__(self, coord, frac, cell, pbc, halo: float):
         self.coord = coord
+        self.frac = frac
+        self.n_atoms = len(coord)
         self.shifts = _image_shifts(cell, pbc, halo)
-        offsets = self.shifts @ cell
-        self.images = (coord[None, :, :] + offsets[:, None, :]).reshape(-1, 3)
-        self.atom = np.tile(np.arange(n_atoms), len(self.shifts))
-        self.n_atoms = n_atoms
+        self.offsets = self.shifts @ cell
         # How far a Euclidean step of `halo` can move each fractional
         # coordinate: the distance between the planes f_j = c and f_j = c + d
         # is d times the cell's perpendicular width along j, so no point
         # within `halo` of x differs from it by more than `halo / width_j`.
-        self.frac = self.images @ inverse
-        self.reach = halo / _perpendicular_widths(cell)
+        # A hair wider, so that rounding cannot drop an image at exactly that
+        # distance: the box only has to hold the answer, the distance below
+        # decides it.
+        self.reach = halo / _perpendicular_widths(cell) * (1.0 + 1e-9) + 1e-12
         # `query` keeps only distances strictly below its bound, so nudge it
         # by one ulp: the halo is a closed ball, and an image at exactly
         # `halo` is a ghost.
         self.bound = np.nextafter(halo, np.inf)
+
+    def _boxed(self, owned: np.ndarray, owned_frac: np.ndarray) -> list:
+        """``(shift index, atoms)`` for every image inside the owned atoms'
+        fractional bounding box grown by ``reach`` -- a superset of the
+        ghosts -- with the owned atoms' own unshifted copies left out."""
+        lo = owned_frac.min(axis=0) - self.reach
+        hi = owned_frac.max(axis=0) + self.reach
+        # Along one axis an image is inside or not whatever the other two
+        # lattice steps are: one mask per axis and step, combined per shift.
+        inside = []
+        for axis in range(3):
+            f = self.frac[:, axis]
+            masks = {}
+            for step in np.unique(self.shifts[:, axis]):
+                mask = (f >= lo[axis] - step) & (f <= hi[axis] - step)
+                masks[int(step)] = mask if mask.any() else None
+            inside.append(masks)
+        not_owned = np.ones(self.n_atoms, dtype=bool)
+        not_owned[owned] = False
+        boxed, planes = [], {}
+        for k, (s0, s1, s2) in enumerate(self.shifts.tolist()):
+            if (s0, s1) not in planes:
+                a, b = inside[0][s0], inside[1][s1]
+                planes[s0, s1] = None if a is None or b is None else a & b
+            plane, c = planes[s0, s1], inside[2][s2]
+            if plane is None or c is None:
+                continue
+            mask = plane & c
+            if not (s0 or s1 or s2):
+                # A shifted copy of an owned atom is a legitimate ghost when
+                # the cell is small; only the unshifted copy is the atom.
+                mask &= not_owned
+            atoms = np.flatnonzero(mask)
+            if len(atoms):
+                boxed.append((k, atoms))
+        return boxed
 
     def ghosts_of(
         self, owned: np.ndarray, owned_frac: np.ndarray, inner: float | None = None
@@ -724,25 +774,24 @@ class _HaloImages:
         objects at 98,304 atoms made that the slowest part of a rebuild):
         keep the images inside the owned atoms' fractional bounding box grown
         by ``reach`` -- a superset -- then those whose nearest owned atom is
-        within ``halo``, exactly the set a ball query would return.
+        within ``halo``, exactly the set a ball query would return, in the
+        order of the image index.
         """
-        lo = owned_frac.min(axis=0) - self.reach
-        hi = owned_frac.max(axis=0) + self.reach
-        boxed = np.flatnonzero(np.all((self.frac >= lo) & (self.frac <= hi), axis=1))
-        if len(owned) and len(boxed):
-            nearest, _ = cKDTree(self.coord[owned]).query(
-                self.images[boxed], k=1, distance_upper_bound=self.bound, workers=-1
-            )
-            found = np.isfinite(nearest)
-            candidates, nearest = boxed[found], nearest[found]
-        else:
-            candidates, nearest = np.empty(0, dtype=int), np.empty(0)
-        # A shifted copy of an owned atom is a legitimate ghost when the cell
-        # is small; only the unshifted copy is the atom itself.
-        is_self = np.isin(self.atom[candidates], owned) & np.all(
-            self.shifts[candidates // self.n_atoms] == 0, axis=1
+        boxed = self._boxed(owned, owned_frac) if len(owned) else []
+        if not boxed:
+            return np.empty(0, dtype=int), 0
+        index = np.concatenate([k * self.n_atoms + atoms for k, atoms in boxed])
+        position = np.concatenate(
+            [self.coord[atoms] + self.offsets[k] for k, atoms in boxed]
         )
-        candidates, nearest = candidates[~is_self], nearest[~is_self]
+        # Built once and asked once: an unbalanced tree is built in half the
+        # time and answers this query as fast.
+        tree = cKDTree(self.coord[owned], balanced_tree=False, compact_nodes=False)
+        nearest, _ = tree.query(
+            position, k=1, distance_upper_bound=self.bound, workers=-1
+        )
+        found = np.isfinite(nearest)
+        candidates, nearest = index[found], nearest[found]
         if inner is None:
             return candidates, 0
         close = nearest <= inner

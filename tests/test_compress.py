@@ -452,8 +452,8 @@ class TestKernel:
         seen = []
         original = DRV._launch_one
 
-        def spy(run, part, device, charge_spin):
-            item = original(run, part, device, charge_spin)
+        def spy(*args):
+            item = original(*args)
             seen.append(item)
             return item
 
