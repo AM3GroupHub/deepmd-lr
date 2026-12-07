@@ -355,6 +355,16 @@ An uncompressed step is device-bound (about 5 ms of host work at 41,472 atoms
 against hundreds on the device) and follows the node count, so the busiest
 device sets the step.
 
+**The heads run on the owned atoms.** DeePMD-kit's graph forward evaluates
+the fitting net on every node and zeroes the ghosts' rows afterwards, and the
+charge head ran on every node too. A node's share of a step is mostly its
+heads, so a ghost cost nearly what an atom does. A partition's energy, charge
+and multipole heads are given the owned rows of the descriptor's output alone
+(`LongRangeEnergyModel._fitting_owned_nodes`); the descriptor still covers
+every node, since one that passes messages reads its ghosts' states. On the
+GB10, 393,216 atoms on four partitions (68 % more nodes than atoms), a
+compressed long-range step: 464 → 386 ms.
+
 The positions may be **unwrapped**. Every rebuild folds the atoms into the
 cell, builds the owners, images and ghosts from the folded positions, and
 expresses each node back relative to the positions it was given, so a node

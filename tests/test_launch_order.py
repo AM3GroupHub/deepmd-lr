@@ -17,6 +17,9 @@ What is pinned:
 - **A partition is sent its own rows**: the atoms it holds, in node order,
   rather than every atom; a graph built from them is the graph built from the
   whole system, and a partition on the gather device is sent nothing.
+- **The heads run on the owned atoms**: the energy head and the charge head
+  of a partition are given its owned nodes' rows of the descriptor, not its
+  ghosts'; the whole system on one device is given every atom, as before.
 """
 
 import numpy as np
@@ -204,3 +207,92 @@ class TestRowsOfAPartition:
         part.set_cell_device(stretched)
         images = torch.cat([v["owned_image"], v["ghost_image"]])
         torch.testing.assert_close(v["node_shift"], images @ stretched)
+
+
+class TestHeadsOnOwnedAtoms:
+    @staticmethod
+    def rows_seen(monkeypatch, model) -> dict:
+        """How many nodes each head was given, per call, by head."""
+        from deepmd_lr.model.lr_model import backbone
+
+        heads = {"energy": backbone(model).fitting_net, "charge": model.charge_fitting}
+        seen = {name: [] for name in heads}
+        for name, head in heads.items():
+            original = type(head).call_graph
+
+            def spy(self, descriptor, atype, *args, _o=original, _n=name, **kwargs):
+                if self is heads[_n]:
+                    seen[_n].append((descriptor.shape[0], atype.shape[0]))
+                return _o(self, descriptor, atype, *args, **kwargs)
+
+            monkeypatch.setattr(type(head), "call_graph", spy)
+        return seen
+
+    @pytest.mark.parametrize("merged", [True, False])
+    def test_a_partition_s_heads_see_its_owned_nodes(self, monkeypatch, host, merged):
+        coord, atype, cell = host
+        model = roughened(build())
+        parts = partition_system(coord, cell, RCUT, 3, skin=1.0)
+        assert all(part.n_node > 2 * part.n_owned for part in parts)
+        # The model's own forward: no partitions, no ghosts, every atom.
+        whole = frame(n_mol=40, box=16.0)
+        serial = model(*whole[:2], box=whole[2])
+        seen = self.rows_seen(monkeypatch, model)
+        out = evaluate_partitioned(
+            model,
+            coord,
+            atype,
+            cell,
+            devices=[DEVICE] * 3,
+            partitions=parts,
+            compute_virial=True,
+            merge_backward=merged,
+        )
+        owned = [(part.n_owned, part.n_owned) for part in parts]
+        assert seen == {"energy": owned, "charge": owned}
+        for key in ("energy", "force", "charge"):
+            reference = serial[key][0].detach().reshape(out[key].shape)
+            difference = float((out[key].detach() - reference).abs().max())
+            assert difference < 1e-9, (key, difference)
+
+    def test_one_device_gives_the_heads_every_atom(self, monkeypatch, host):
+        from deepmd_lr.nvalchemi.partition import whole_system
+
+        coord, atype, cell = host
+        model = roughened(build())
+        seen = self.rows_seen(monkeypatch, model)
+        evaluate_partitioned(
+            model,
+            coord,
+            atype,
+            cell,
+            devices=[DEVICE],
+            partitions=[whole_system(len(coord), True, cell)],
+            merge_backward=True,
+        )
+        n = len(coord)
+        assert seen == {"energy": [(n, n)], "charge": [(n, n)]}
+
+    def test_the_ghosts_rows_of_the_energy_head_are_zeros(self):
+        """What the lower's ownership mask would have made of them."""
+        from deepmd_lr.model.lr_model import backbone
+
+        model = roughened(build())
+        fitting = backbone(model).fitting_net
+        rng = np.random.default_rng(1)
+        descriptor = torch.as_tensor(
+            rng.normal(size=(7, fitting.dim_descrpt)),
+            dtype=next(fitting.parameters()).dtype,
+            device=DEVICE,
+        )
+        types = torch.as_tensor([0, 1, 1, 0, 1, 1, 0], device=DEVICE)
+        every = fitting.call_graph(descriptor, types)
+        with model._fitting_owned_nodes(4):
+            leading = fitting.call_graph(descriptor, types)
+        assert "call_graph" not in vars(fitting)
+        assert every.keys() == leading.keys()
+        for key, value in every.items():
+            assert leading[key].shape == value.shape
+            torch.testing.assert_close(leading[key][:4], value[:4], rtol=1e-6, atol=0)
+            assert float(leading[key][4:].abs().max()) == 0.0
+            assert float(value[4:].abs().max()) > 0.0

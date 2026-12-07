@@ -247,6 +247,15 @@ def _owned(values, n_owned: int):
     return None if values is None else values[:n_owned]
 
 
+def _owned_charges(model, features, rot_mat, node_type, n_owned: int) -> torch.Tensor:
+    """The charge head on the owned nodes alone, ``(n_owned,)``: a ghost's
+    charge is its owner's to predict, and a head run on every node spends on
+    the ghosts what it spends on the atoms."""
+    return model.raw_charges(
+        features[:n_owned], _owned(rot_mat, n_owned), node_type[:n_owned]
+    )
+
+
 def _on_nodes(owned_values: torch.Tensor, part: Partition) -> torch.Tensor:
     """Per-owned-atom values on the partition's node axis, zero on ghosts."""
     out = torch.zeros(
@@ -264,14 +273,16 @@ def charges_from_capture(model, captured, node_type, n_owned: int):
     When the graph lower found the short contacts itself, the envelope is
     theirs, a plain value, and ``contacts`` carries its derivative; otherwise
     it is computed here, attached to the graph, and ``contacts`` is None."""
-    raw = model.raw_charges(captured["features"], captured["rot_mat"], node_type)
+    raw = _owned_charges(
+        model, captured["features"], captured["rot_mat"], node_type, n_owned
+    )
     contacts = captured.get("contacts")
     if contacts is not None:
-        return raw[:n_owned], contacts.envelope[:n_owned], contacts
+        return raw, contacts.envelope[:n_owned], contacts
     envelope = model.charge_envelope(
         node_type, captured["edge_index"], captured["edge_vec"], captured["edge_mask"]
     )
-    return raw[:n_owned], _owned(envelope, n_owned), None
+    return raw, _owned(envelope, n_owned), None
 
 
 def partition_charges(model, graph, node_type, n_owned: int, charge_spin=None):
@@ -294,11 +305,11 @@ def partition_charges(model, graph, node_type, n_owned: int, charge_spin=None):
             "DP_CUDA_INFER (it must be exactly 1)."
         )
     features, rot_mat = _run_backbone(model, graph, node_type, charge_spin)
-    raw = model.raw_charges(features, rot_mat, node_type)
+    raw = _owned_charges(model, features, rot_mat, node_type, n_owned)
     envelope = model.charge_envelope(
         node_type, graph.edge_index, graph.edge_vec, graph.edge_mask
     )
-    return raw[:n_owned], _owned(envelope, n_owned)
+    return raw, _owned(envelope, n_owned)
 
 
 def partition_graph(
@@ -822,6 +833,10 @@ def _launch_one(run: _Run, part: Partition, device, found, charge_spin) -> _Laun
         )
         with contextlib.ExitStack() as stack:
             captured = stack.enter_context(capture)
+            if part.n_owned < part.n_node:
+                # The energy head on the owned atoms: the lower would run it
+                # on the ghosts as well, and zero what it found there.
+                stack.enter_context(local._fitting_owned_nodes(part.n_owned))
             # Merged: the lower stops after the atomic energies and leaves
             # their backward to wait for the charge response.
             deferred = (
@@ -892,13 +907,14 @@ def _partition_moments(model, captured, node_type, n_owned: int):
             "a model with a multipole head needs the shared backbone capture, "
             "but this partition's forward did not give one"
         )
+    owned_type = node_type[:n_owned]
     dipole, quadrupole = model.raw_moments(
-        captured["features"], captured["equivariant"], node_type
+        captured["features"][:n_owned], captured["equivariant"][:n_owned], owned_type
     )
-    keep = charge_mask(model, node_type[None])[0, :n_owned].to(dipole.dtype)
-    dipole = dipole[:n_owned] * keep[:, None]
+    keep = charge_mask(model, owned_type[None])[0].to(dipole.dtype)
+    dipole = dipole * keep[:, None]
     if quadrupole is not None:
-        quadrupole = quadrupole[:n_owned] * keep[:, None, None]
+        quadrupole = quadrupole * keep[:, None, None]
     return dipole, quadrupole
 
 

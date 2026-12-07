@@ -242,6 +242,11 @@ def _hooked(obj: Any, name: str, replacement: Any) -> Iterator[None]:
             delattr(obj, name)
 
 
+def _leading(rows: torch.Tensor | None, n: int) -> torch.Tensor | None:
+    """The first ``n`` rows, or None for None."""
+    return None if rows is None else rows[:n]
+
+
 #: The energy fitting nets a ``dp_lr`` model accepts: DeePMD-kit's standard
 #: one, and the one it pairs with the DPA4 descriptor. Both are invariant
 #: per-atom energy heads.
@@ -1098,6 +1103,55 @@ class LongRangeEnergyModel(EnergyModel):
                 yield captured
         finally:
             self._capture_depth -= 1
+
+    @contextlib.contextmanager
+    def _fitting_owned_nodes(self, n_owned: int) -> Iterator[None]:
+        """Evaluate the energy head on the leading ``n_owned`` nodes alone.
+
+        DeePMD-kit's graph forward runs the fitting net on every node and
+        zeroes afterwards the rows its caller does not own. A partition's
+        ghosts are nodes too -- 45 % more of them at 1,956,864 atoms on two
+        devices -- and a node's share of a step is mostly its heads. So for
+        the duration of one lower call the head is given the owned rows of
+        the descriptor's output, and the ghosts' rows of its result are the
+        zeros the mask would have made of them. The descriptor still covers
+        every node: a message-passing one reads its ghosts' states.
+        """
+        fitting = backbone(self).fitting_net
+        unhooked = fitting.call_graph
+
+        def owned(
+            descriptor: torch.Tensor,
+            atype: torch.Tensor,
+            gr: torch.Tensor | None = None,
+            g2: Any = None,
+            h2: Any = None,
+            fparam: torch.Tensor | None = None,
+            aparam: torch.Tensor | None = None,
+        ) -> dict[str, torch.Tensor]:
+            n_node = descriptor.shape[0]
+            if n_owned >= n_node:
+                return unhooked(
+                    descriptor, atype, gr=gr, g2=g2, h2=h2, fparam=fparam, aparam=aparam
+                )
+            out = unhooked(
+                descriptor[:n_owned],
+                atype[:n_owned],
+                gr=_leading(gr, n_owned),
+                g2=g2,
+                h2=h2,
+                fparam=_leading(fparam, n_owned),
+                aparam=_leading(aparam, n_owned),
+            )
+            return {
+                key: torch.cat(
+                    [value, value.new_zeros((n_node - n_owned, *value.shape[1:]))]
+                )
+                for key, value in out.items()
+            }
+
+        with _hooked(fitting, "call_graph", owned):
+            yield
 
     @contextlib.contextmanager
     def _deferring_backward(self) -> Iterator[dict]:
