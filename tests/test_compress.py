@@ -432,16 +432,16 @@ class TestKernel:
         assert "force_charge_response" not in out[True]
         assert "virial_charge_response" not in out[True]
         assert np.abs(out[False]["force_charge_response"]).max() > 1e-3
-        # 1e-8, 1e-6 and 4e-6 measured: summation order in float32.
-        for key, ceiling in (("energy", 1e-6), ("charge", 1e-6), ("force", 2e-5),
+        # 1e-6, 1e-8, 4e-6 and 3e-5 measured: summation order in float32.
+        for key, ceiling in (("energy", 1e-5), ("charge", 1e-6), ("force", 2e-5),
                              ("virial", 2e-4)):
             difference = np.abs(out[True][key] - out[False][key]).max()
             assert difference < ceiling, (n, key, difference)
 
     def test_the_merged_backward_stops_at_the_edge_vectors(self, monkeypatch):
-        """What makes it cheaper than the route through the coordinates: no
-        float64 pair vectors, no differentiable path to the nodes, and one
-        descriptor backward instead of two."""
+        """What makes it cheaper than two passes: the lower leaves its
+        backward to the caller, so the descriptor's runs once, on the float32
+        edge vectors, with no differentiable path to the nodes."""
         from torch.profiler import ProfilerActivity, profile
 
         from deepmd_lr.nvalchemi import evaluate_partitioned
@@ -465,8 +465,9 @@ class TestKernel:
                     model, coord, atype, cell, devices=[DEVICE], merge_backward=merged
                 )
             (item,) = seen
-            assert item.on_edges is merged
+            assert (item.deferred is not None) is merged
             assert item.graph.edge_vec.dtype == torch.float32
+            assert item.graph.edge_vec.is_leaf is merged
             assert item.node_coord.requires_grad is not merged
             backwards = sum(
                 event.count
@@ -475,22 +476,47 @@ class TestKernel:
             )
             assert backwards == n_backward, (merged, backwards)
 
-    def test_the_born_tensor_keeps_the_separate_backwards(self):
-        from deepmd_lr.nvalchemi import evaluate_partitioned
+    @pytest.mark.parametrize("n", [1, 2])
+    def test_the_born_tensor_adds_one_backward_of_its_own(self, n):
+        """The Born tensor needs the charges' own gradient on the edges, a
+        second cotangent through the descriptor that no energy backward can
+        supply. With it the step takes that backward and the merged one: the
+        same forces, virial and tensors as the separate passes."""
+        from torch.profiler import ProfilerActivity, profile
+
+        from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
 
         model = build32()
         model.enable_compression()
         coord, atype, cell = (t[0].cpu().numpy() for t in frame(n_mol=40, box=16.0))
-        out = evaluate_partitioned(
-            model,
-            coord,
-            atype,
-            cell,
-            devices=[DEVICE],
-            compute_born=True,
-            merge_backward=True,
-        )
-        assert "force_charge_response" in out and "born_charge" in out
+        out, backwards = {}, {}
+        for merged in (False, True):
+            with profile(activities=[ProfilerActivity.CPU]) as prof:
+                out[merged] = to_numpy(
+                    evaluate_partitioned(
+                        model,
+                        coord,
+                        atype,
+                        cell,
+                        n_partitions=n,
+                        devices=[DEVICE] * n,
+                        compute_born=True,
+                        compute_virial=True,
+                        merge_backward=merged,
+                    )
+                )
+            backwards[merged] = sum(
+                event.count
+                for event in prof.key_averages()
+                if event.key == "deepmd::dpa4c_graph_compress_backward"
+            )
+        assert "force_charge_response" in out[False]
+        assert "force_charge_response" not in out[True]
+        assert backwards == {False: 2 * n, True: 2 * n}
+        for key, ceiling in (("energy", 1e-5), ("force", 2e-5), ("virial", 2e-4),
+                             ("born_charge", 1e-5)):
+            difference = np.abs(out[True][key] - out[False][key]).max()
+            assert difference < ceiling, (n, key, difference)
 
     @pytest.mark.parametrize("stride", [0.01, 0.002])
     def test_compressed_matches_uncompressed(self, stride):

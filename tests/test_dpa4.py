@@ -768,21 +768,33 @@ class TestEngine:
         assert energy == pytest.approx(energy_apart, abs=1e-9)
         assert (force - force_apart).abs().max() < 1e-9
 
-    def test_the_born_tensor_keeps_the_separate_backwards(self):
-        from deepmd_lr.nvalchemi import evaluate_partitioned
+    def test_the_born_tensor_rides_with_the_merged_backward(self):
+        """Born tensors take the charges' own gradient first; the forces
+        still come from the one merged backward, and nothing changes."""
+        from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
 
         model = build_dpa4(n_blocks=1)
         coord, atype, cell = self.host(crowded())
-        out = evaluate_partitioned(
-            model,
-            coord,
-            atype,
-            cell,
-            devices=[DEVICE],
-            compute_born=True,
-            merge_backward=True,
-        )
-        assert "force_charge_response" in out and "born_charge" in out
+        out = {
+            merged: to_numpy(
+                evaluate_partitioned(
+                    model,
+                    coord,
+                    atype,
+                    cell,
+                    devices=[DEVICE],
+                    compute_born=True,
+                    compute_virial=True,
+                    merge_backward=merged,
+                )
+            )
+            for merged in (False, True)
+        }
+        assert "force_charge_response" in out[False]
+        assert "force_charge_response" not in out[True]
+        for key in ("energy", "force", "virial", "born_charge"):
+            difference = np.abs(out[True][key] - out[False][key]).max()
+            assert difference < 1e-9, key
 
     def test_the_halo_is_as_deep_as_the_reach(self):
         from deepmd_lr.nvalchemi import partition_system

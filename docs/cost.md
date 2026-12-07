@@ -48,26 +48,43 @@ uncompressed model on 50 water frames the tabulation error is 1e-5 eV/Å in
 force and 1e-7 e in charge and Born tensors, three orders below the model's
 error against DFT; stride 0.002 Å gains nothing over the default 0.01.
 
-### One backward for a compressed long-range model
+### One backward for both energies
 
-The table above took two backward passes through the descriptor in every
-step: DeePMD-kit's lower differentiated the short-range energy, and the
-charge-response force went through the descriptor again, then onto the nodes
-through the list's float64 pair vectors with two `index_add_` over the whole
-edge axis. The MD evaluator now differentiates `sum_i E_i + sum_j dE/dq_j
-raw_j` once per partition, stops at the float32 edge vectors, as DeePMD-kit's
-own lower does, and lets DeePMD-kit's `edge_energy_deriv` scatter that
-gradient into forces and the virial (`evaluator.merge_backward`, on by
-default; two passes remain when Born tensors are computed).
+The numbers above took two backward passes through the descriptor per
+evaluation. DeePMD-kit's graph lower differentiates the short-range energy as
+soon as it has it, which is before the long-range term exists, so the
+charge-response force went through the descriptor again.
 
-GB10, the water model of `experiments/water`, compressed, NVE at 0.5 fs, one
-device, ms per step:
+The model's lower now leaves that backward to whoever adds the long-range
+term (`LongRangeEnergyModel._deferring_backward`): the model's own forward,
+in training and in inference, and the MD evaluator
+(`evaluator.merge_backward`, on by default). They differentiate
+`sum_i E_i + E_lr` once, onto the edge vectors, and DeePMD-kit's edge scatter
+turns that gradient into the force and the virial
+(`deepmd_lr/edge_scatter.py`). This holds for a compressed and an
+uncompressed descriptor, with a `zbl` block and with a multipole head. Born
+tensors add one backward of their own, for the charges' gradient, which no
+energy backward can supply; with them a step takes two where it took three in
+the serial model, and the partitioned one no longer assembles the response
+through the list's float64 vectors.
 
-| atoms | short-range | long-range, two backwards | long-range, one | peak GiB |
-|---:|---:|---:|---:|---|
-| 12,288 | 4.7 | 12.3 | **8.2** | 0.27 → 0.20 |
-| 98,304 | 35.5 | 60.1 | **40.2** | 2.01 → 1.46 |
-| 786,432 | 243 | 458 | **306** | 15.9 → 11.5 |
+GB10, the water model of `experiments/water` (192 atoms per frame), one
+device. Training, batch 32, seconds per batch:
 
-The forces are those of the two passes to float32 round-off (3e-6 eV/Å at
-most on these boxes, at 1, 2 and 4 partitions).
+| short-range | long-range, two backwards | long-range, one |
+|---:|---:|---:|
+| 0.410 | 0.654 | **0.473** |
+
+MD with the compressed model, NVE at 0.5 fs, ms per step:
+
+| atoms | short-range | long-range, two backwards | one | with Born tensors, before | now |
+|---:|---:|---:|---:|---:|---:|
+| 12,288 | 4.7 | 12.3 | **8.1** | 9.6 | 9.9 |
+| 98,304 | 35.5 | 60.1 | **41.0** | 69.1 | **54.2** |
+| 786,432 | 243 | 458 | **310** | 536 | **425** |
+
+Peak memory at 786,432 atoms falls from 15.9 to 10.2 GiB (16.9 to 11.2 with
+Born tensors). The forces are those of the separate backwards to round-off:
+1e-10 eV/Å for a float64 model, 3e-6 for the compressed float32 one, at 1, 2
+and 4 partitions; the weight gradient of a training loss agrees to 3e-15 of
+its size.

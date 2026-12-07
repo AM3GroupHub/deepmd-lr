@@ -21,6 +21,12 @@ The charge head reads the descriptor features the energy head has already
 computed (``_capturing_backbone``), so a frame runs the descriptor once. A
 second pass, ``_predict_charges``, runs only when the energy path did not go
 through the graph lower and so left nothing to capture.
+
+The backward runs once as well. What the charges put into the energy does
+depend on ``edge_vec``, so the graph lower leaves its own backward to this
+branch (``_deferring_backward``), which differentiates the short-range energy
+and the long-range one together: one pass through the descriptor for the
+short-range force and the charge response, in training and in inference.
 """
 
 import contextlib
@@ -50,6 +56,13 @@ from deepmd.dpmodel.model.edge_transform_output import (
 from deepmd.dpmodel.model.model_factory import (
     get_model_components,
 )
+from deepmd.dpmodel.output_def import (
+    FittingOutputDef,
+    OutputVariableDef,
+)
+from deepmd.dpmodel.utils.neighbor_graph import (
+    NeighborGraph,
+)
 from deepmd.dpmodel.utils.neighbor_graph.derivatives import (
     edge_force_virial,
 )
@@ -65,6 +78,9 @@ from deepmd.pt_expt.descriptor import (
 from deepmd.pt_expt.fitting import (
     BaseFitting,
 )
+from deepmd.pt_expt.model.edge_transform_output import (
+    fit_output_to_model_output_graph,
+)
 from deepmd.pt_expt.model.ener_model import (
     EnergyModel,
 )
@@ -79,6 +95,9 @@ from deepmd_lr.born import (
 from deepmd_lr.compress import (
     FOLDED_ATTR,
     folded_charge_spin,
+)
+from deepmd_lr.edge_scatter import (
+    scatter_edge_gradient,
 )
 from deepmd_lr.fitting.charge import (
     charge_mask,
@@ -584,6 +603,10 @@ class LongRangeEnergyModel(EnergyModel):
         #: The contacts of the graph lower now running, for the capture it
         #: runs inside to take along; None outside one and on the torch path.
         self._contacts: Contacts | None = None
+        #: Set while a caller has asked the graph lower to leave the energy's
+        #: backward to it (:meth:`_deferring_backward`): the lower then fills
+        #: this with what that backward needs. None otherwise.
+        self._deferred: dict | None = None
         #: Rows of the Hessian to report per training step, ``hessian_rows``
         #: and ``hessian_row_index``, for a Hessian loss; 0 for none. Set by
         #: the ``ener_lr`` loss when it supervises Hessians, never saved, and
@@ -1077,6 +1100,107 @@ class LongRangeEnergyModel(EnergyModel):
             self._capture_depth -= 1
 
     @contextlib.contextmanager
+    def _deferring_backward(self) -> Iterator[dict]:
+        """Ask the graph lower to leave the energy's backward to the caller.
+
+        DeePMD-kit's lower differentiates the short-range energy as soon as it
+        has it, which is before the long-range term exists: the charge
+        response then costs a second backward through the same descriptor.
+        Inside this context the lower stops after the atomic energies
+        (:meth:`_lower_deferred`) and fills the yielded dict with the reduced
+        energy, still attached, and the graph whose ``edge_vec`` is its leaf.
+        Whoever holds the context adds what else depends on that leaf -- the
+        charges times ``dE/dq``, the moments, an attached envelope -- and
+        differentiates the sum once
+        (:func:`~deepmd_lr.edge_scatter.scatter_edge_gradient`).
+
+        The dict stays empty where the lower was not reached or could not
+        defer (an atomic virial, a spin): the caller then has the lower's own
+        force, as before.
+        """
+        deferred: dict = {}
+        previous, self._deferred = self._deferred, deferred
+        try:
+            yield deferred
+        finally:
+            self._deferred = previous
+
+    def _reduce_only_def(self) -> FittingOutputDef:
+        """The atomic output definition with nothing left to differentiate,
+        so that DeePMD-kit's own transform reduces the outputs per frame
+        (ghost rows and all) and stops there."""
+        return FittingOutputDef(
+            [
+                OutputVariableDef(
+                    var.name,
+                    var.shape,
+                    reducible=var.reducible,
+                    atomic=var.atomic,
+                    category=var.category,
+                    magnetic=var.magnetic,
+                    intensive=var.intensive,
+                )
+                for var in self.atomic_output_def().get_data().values()
+            ]
+        )
+
+    def _lower_deferred(
+        self,
+        atype: torch.Tensor,
+        n_node: torch.Tensor,
+        n_local: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_vec: torch.Tensor,
+        edge_mask: torch.Tensor,
+        destination_order: torch.Tensor | None,
+        destination_row_ptr: torch.Tensor | None,
+        source_order: torch.Tensor | None,
+        source_row_ptr: torch.Tensor | None,
+        destination_sorted: bool,
+        **kwargs: Any,
+    ) -> dict[str, torch.Tensor]:
+        """The graph lower without its backward: the atomic model on a graph
+        whose ``edge_vec`` is a fresh leaf, as DeePMD-kit's lower makes it,
+        and DeePMD-kit's transform for the per-frame energy. The force and
+        the virial it returns are zero; :attr:`_deferred` receives what the
+        caller needs to compute them together with its own terms."""
+        leaf = edge_vec.detach().requires_grad_(True)
+        graph = NeighborGraph(
+            n_node=n_node,
+            edge_index=edge_index,
+            edge_vec=leaf,
+            edge_mask=edge_mask,
+            n_local=n_local,
+            destination_order=destination_order,
+            destination_row_ptr=destination_row_ptr,
+            source_order=source_order,
+            source_row_ptr=source_row_ptr,
+            destination_sorted=destination_sorted,
+        )
+        atomic_ret = self.atomic_model.forward_common_atomic_graph(
+            graph,
+            atype,
+            fparam=kwargs.get("fparam"),
+            aparam=kwargs.get("aparam"),
+            charge_spin=kwargs.get("charge_spin"),
+            comm_dict=kwargs.get("comm_dict"),
+        )
+        n_cap, nf = atype.shape[0], n_node.shape[0]
+        result = fit_output_to_model_output_graph(
+            atomic_ret,
+            self._reduce_only_def(),
+            graph,
+            create_graph=self.training,
+            mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
+            node_capacity=n_cap,
+            n_local=n_local,
+        )
+        result["energy_derv_r"] = leaf.new_zeros((n_cap, 1, 3))
+        result["energy_derv_c_redu"] = leaf.new_zeros((nf, 1, 9))
+        self._deferred.update(energy=result["energy_redu"], graph=graph, n_cap=n_cap)
+        return result
+
+    @contextlib.contextmanager
     def _enveloping_energy(
         self, atype: torch.Tensor, factor: torch.Tensor | None = None
     ) -> Iterator[dict]:
@@ -1400,6 +1524,7 @@ class LongRangeEnergyModel(EnergyModel):
         charge_spin: torch.Tensor | None,
         do_atomic_virial: bool,
         shared: dict | None = None,
+        deferred: dict | None = None,
     ) -> dict[str, torch.Tensor]:
         """Long-range energy with its own force and virial.
 
@@ -1407,6 +1532,12 @@ class LongRangeEnergyModel(EnergyModel):
         energy is not a function of ``edge_vec``; see the module docstring.
         ``shared`` is the captured backbone (:meth:`_capturing_backbone`), or
         None to run it again (:meth:`_direct_long_range`).
+
+        ``deferred`` is what the graph lower left when it skipped its own
+        backward (:meth:`_deferring_backward`): the short-range energy is
+        then differentiated here, in the same backward as the charge
+        response, and the force and virial returned are the two terms'
+        together, the lower's own being zero.
         """
         if do_atomic_virial:
             # The k-space energy is collective: there is no per-atom virial
@@ -1429,9 +1560,9 @@ class LongRangeEnergyModel(EnergyModel):
         filtered = self._charge_filter_for(charge_spin, mask)
         args = (term, geometry, atype, charge_spin, mask, filtered)
         if shared is not None:
-            result = self._shared_long_range(shared, *args)
+            result = self._shared_long_range(shared, *args, deferred=deferred)
         else:
-            result = self._direct_long_range(*args)
+            result = self._direct_long_range(*args, deferred=deferred)
         atom_energy = result["atom_energy"]
         out = {
             "atom_energy": atom_energy,
@@ -1495,6 +1626,7 @@ class LongRangeEnergyModel(EnergyModel):
         charge_spin: torch.Tensor | None,
         mask: torch.Tensor,
         filtered: Callable[[_Charges], torch.Tensor],
+        deferred: dict | None = None,
     ) -> dict[str, torch.Tensor | None]:
         """The long-range energy and its derivatives on the captured backbone.
 
@@ -1506,6 +1638,11 @@ class LongRangeEnergyModel(EnergyModel):
         the sum's explicit geometry dependence. The energy head's backward
         sets ``retain_graph=True``, which keeps the captured graph traversable
         here.
+
+        With ``deferred`` the lower has not differentiated the short-range
+        energy: it joins the sum here, one backward reaches the descriptor
+        for both, and the force and virial of the edge gradient are the
+        short-range term's and the charge response's together.
         """
         nf, nloc = atype.shape[0], atype.shape[1]
         create_graph = self.training
@@ -1526,11 +1663,17 @@ class LongRangeEnergyModel(EnergyModel):
             geometry.coord, charge, geometry.box, mask=mask, **charges.moments
         )
         edge_vec = shared["edge_vec"]
+        total = atom_energy.sum()
+        if deferred:
+            # The lower's leaf is the one the capture saw; the energies hang
+            # off nothing else.
+            edge_vec = deferred["graph"].edge_vec
+            total = total + deferred["energy"].sum()
         leaves = [geometry.leaf, geometry.eps, edge_vec]
         if contacts is not None:
             leaves.append(charges.envelope)
         grad_coord, grad_eps, g_e, *through_envelope = torch.autograd.grad(
-            atom_energy.sum(),
+            total,
             leaves,
             create_graph=create_graph,
             retain_graph=True,
@@ -1539,13 +1682,18 @@ class LongRangeEnergyModel(EnergyModel):
             # The charges took the envelope as a plain factor: its share of
             # the response comes from the list of contacts.
             g_e = add_envelope_gradient(g_e, contacts, through_envelope[0])
-        response_force, _atom_virial, response_virial = edge_force_virial(
-            g_e,
-            edge_vec,
-            shared["edge_index"],
-            shared["edge_mask"],
-            shared["n_node"],
-        )
+        if deferred:
+            response_force, response_virial = scatter_edge_gradient(
+                g_e, deferred["graph"], deferred["n_cap"], differentiable=create_graph
+            )
+        else:
+            response_force, _atom_virial, response_virial = edge_force_virial(
+                g_e,
+                edge_vec,
+                shared["edge_index"],
+                shared["edge_mask"],
+                shared["n_node"],
+            )
         born = None
         if self.compute_born:
             # A second, cheaper VJP over the tape the gradient above left
@@ -1602,10 +1750,13 @@ class LongRangeEnergyModel(EnergyModel):
         charge_spin: torch.Tensor | None,
         mask: torch.Tensor,
         filtered: Callable[[_Charges], torch.Tensor],
+        deferred: dict | None = None,
     ) -> dict[str, torch.Tensor | None]:
         """The long-range energy and its derivatives from a second backbone
         pass on a graph strained with ``geometry``, for when the energy path
-        did not go through the graph lower and nothing was captured."""
+        did not go through the graph lower and nothing was captured. A lower
+        that deferred its backward and still left no capture gets its
+        short-range force and virial here, from a backward of its own."""
         self._refuse_compressed_fallback()
         if self.has_multipoles:
             raise NotImplementedError(
@@ -1640,12 +1791,25 @@ class LongRangeEnergyModel(EnergyModel):
             [geometry.leaf, geometry.eps],
             create_graph=self.training,
         )
+        nf, nloc = atype.shape[0], atype.shape[1]
+        force, virial = -grad_coord, (-grad_eps).reshape(nf, 3, 3)
+        if deferred:
+            (g_e,) = torch.autograd.grad(
+                deferred["energy"].sum(),
+                deferred["graph"].edge_vec,
+                create_graph=self.training,
+            )
+            short_force, short_virial = scatter_edge_gradient(
+                g_e, deferred["graph"], deferred["n_cap"], differentiable=self.training
+            )
+            force = force + short_force.reshape(nf, nloc, 3)
+            virial = virial + short_virial.reshape(nf, 3, 3)
         return {
             "atom_energy": atom_energy,
             "charge": charge,
             "shift": charges.shift,
-            "force": -grad_coord,
-            "virial": (-grad_eps).reshape(atype.shape[0], 9),
+            "force": force,
+            "virial": virial.reshape(nf, 9),
             "born": None,
         }
 
@@ -1689,7 +1853,15 @@ class LongRangeEnergyModel(EnergyModel):
                 "no periodic images, but the frame has a cell. A model trained "
                 "with method 'isolated' runs on systems with no periodic axis."
             )
-        with self._capturing_backbone(atype) as captured:
+        with contextlib.ExitStack() as stack:
+            captured = stack.enter_context(self._capturing_backbone(atype))
+            # With a long-range term the lower leaves its backward to
+            # `_long_range`, which differentiates both energies at once.
+            deferred = (
+                stack.enter_context(self._deferring_backward())
+                if self.has_long_range
+                else None
+            )
             short_range = super().forward(
                 coord,
                 atype,
@@ -1710,6 +1882,7 @@ class LongRangeEnergyModel(EnergyModel):
                 charge_spin,
                 do_atomic_virial,
                 shared=self._usable(captured),
+                deferred=deferred or None,
             )
             out = self._combine(short_range, long_range)
         if self.hessian_rows > 0:
@@ -1982,9 +2155,20 @@ class LongRangeEnergyModel(EnergyModel):
             contacts = zbl.contacts(atype, edge_index, edge_vec, edge_mask, owned)
         self._contacts = contacts
         factor = None if contacts is None else contacts.envelope
+        # A caller that adds its own terms on this graph takes the backward
+        # too (`_deferring_backward`); an atomic virial and a spin are what
+        # DeePMD-kit's own lower still has to assemble itself.
+        lower = super().forward_common_lower_graph
+        arguments: dict = {"do_atomic_virial": do_atomic_virial}
+        if (
+            self._deferred is not None
+            and not do_atomic_virial
+            and kwargs.get("spin") is None
+        ):
+            lower, arguments = self._lower_deferred, {}
         try:
             with self._enveloping_energy(atype, factor) as state:
-                result = super().forward_common_lower_graph(
+                result = lower(
                     atype,
                     n_node,
                     n_local,
@@ -1996,7 +2180,7 @@ class LongRangeEnergyModel(EnergyModel):
                     source_order,
                     source_row_ptr,
                     destination_sorted=destination_sorted,
-                    do_atomic_virial=do_atomic_virial,
+                    **arguments,
                     **kwargs,
                 )
         finally:

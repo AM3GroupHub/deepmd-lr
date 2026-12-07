@@ -361,7 +361,7 @@ class DistributedEvaluator:
             compute_virial, compute_born, efield, charge_spin, charge_filter, eps_inf
         )
         #: One backward per partition for the short-range and the
-        #: charge-response force together, where the model allows it
+        #: charge-response force together
         #: (:func:`~deepmd_lr.nvalchemi.driver.evaluate_partitioned`); False
         #: reports the two apart, for one descriptor backward more.
         self.merge_backward = True

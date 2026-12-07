@@ -437,9 +437,9 @@ Initial sizing and overflow recovery synchronise with the host. A warm
 compressed search fits within the evaluator's existing status readback.
 A compressed model takes the kernel's float32 vectors over the full buffers,
 since its kernels walk the CSR
-rows and never see the tail. With a long-range term its one merged backward
-ends at those vectors; only the two-pass route (Born tensors) needs `edge_vec`
-differentiable. An uncompressed model gets vectors in its own precision on a
+rows and never see the tail. With a long-range term the one merged backward
+ends at those vectors; only separate backwards (`merge_backward = False`)
+need `edge_vec` differentiable. An uncompressed model gets vectors in its own precision on a
 compact edge axis, at the cost of one edge-count download per partition, because
 its descriptor processes every edge it is handed.
 
@@ -567,17 +567,17 @@ the evaluation counts.
 
 - **`stress` is available, opt-in.** Pass `compute_virial=True` and read
   `evaluator.virial` (eV) or `evaluator.stress` (eV/Å³, ASE's sign
-  convention). It is off by default because it costs a strain leaf per
-  partition and an extra target in the charge-response backward; the
-  `(energy, forces)` return is unchanged either way.
+  convention). It is off by default because the reciprocal sum then takes a
+  strain derivative as well (and, with separate backwards, every partition
+  a strain leaf); the `(energy, forces)` return is unchanged either way.
 
   All three contributions decompose. The short-range virial is the sum of the
   per-partition `energy_derv_c_redu`, since each edge survives in exactly one
   partition. The reciprocal virial is a strain derivative taken on the gather
-  device. The charge-response virial strains each partition's edge vectors
-  and backpropagates `dE/dq` into the strain leaf (a compressed model's merged
-  backward takes it from DeePMD-kit's edge scatter instead, with no strain
-  leaf). This includes periodic
+  device. The charge-response virial comes with the short-range one from
+  DeePMD-kit's edge scatter of the one merged gradient; with separate
+  backwards it strains each partition's edge vectors and backpropagates
+  `dE/dq` into the strain leaf. This includes periodic
   offsets because every term of `r_j + S H − r_i` deforms alike. Verified
   against the serial virial, itself finite-difference checked, to ~6e-15,
   symmetric, and identical at 1, 2, 4 and 8 partitions.

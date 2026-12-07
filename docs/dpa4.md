@@ -146,8 +146,9 @@ The first call compiles the kernels (some 10 s more, once per shape).
 Those steps took two backward passes through the descriptor: DeePMD-kit's
 graph lower differentiates the short-range energy itself, and the
 charge-response force needs the descriptor's derivative again once the
-long-range term has given `dE/dq`. The MD evaluator now takes both in one
-pass: each partition keeps its atomic energies attached and differentiates
+long-range term has given `dE/dq`. The model's lower now leaves that backward
+to its caller ([cost](cost.md#one-backward-for-both-energies)), and the MD
+evaluator takes both in one pass: each partition differentiates
 `sum_i E_i + sum_j dE/dq_j raw_j` once (`evaluator.merge_backward`, on by
 default). Same system, same shared GPU:
 
@@ -159,11 +160,9 @@ default). Same system, same shared GPU:
 The total force and virial are those of the two passes to round-off; the
 charge response is no longer reported on its own
 (`results["force_charge_response"]`), so set `evaluator.merge_backward =
-False` to see it. A compressed DPA4C merges them too, with the backward
-ending at the edge vectors
-([cost](cost.md#one-backward-for-a-compressed-long-range-model)). Two passes
-remain at `DP_CUDA_INFER >= 2`, with a `zbl` block, and when Born tensors are
-computed.
+False` to see it. The same holds for a compressed DPA4C, with a `zbl` block
+and at any `DP_CUDA_INFER` level. Born tensors add one backward of their own,
+for the charges' gradient, which no energy backward can supply.
 
 `DP_AMP_INFER=1` (bf16 in the blocks) is not recommended: it moved the forces
 of that model by 0.0017 eV/Å on average and 0.008 at most, a quarter of the

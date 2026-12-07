@@ -123,12 +123,15 @@ partitions come back to it as ghost forces do. Verified against the serial
 tensor to 5e-16 at 1, 2 and 4 partitions, with the net field force `Q·E` to
 1e-15.
 
-**On the GPU-direct list the Born pass is one kernel, and its backward is
-shared with the charge response.** Both start from the same VJP of the raw
-charges onto the edge vectors; because DPA4C is one-hop, the weighted
-cotangent the charge-response force needs is that gradient times each edge's
-destination weight, so `_charge_response_force` reuses it instead of a second
-backward through the descriptor (on DPA4 it runs that second backward). The edge half, `1/2 (sum_in − sum_out) r ⊗ g`,
+**On the GPU-direct list the Born pass is one kernel, and the step takes two
+backwards through the descriptor in all.** The first is the VJP of the raw
+charges onto the edge vectors, which the tensor is built from. The second is
+the one merged backward of every step, of the short-range energy and the
+charge response together ([cost](cost.md#one-backward-for-both-energies));
+the two cotangents are independent, so neither can stand in for the other.
+With `merge_backward = False` the response is reported apart instead, and on
+a one-hop descriptor it reuses the Born gradient times each edge's destination
+weight. The edge half, `1/2 (sum_in − sum_out) r ⊗ g`,
 is summed along the destination and source CSR rows by a Warp kernel
 (`deepmd_lr/nvalchemi/born_csr.py`): one thread per node, float64
 accumulation, no `(E, 3, 3)` temporary, no atomics, deterministic. The
