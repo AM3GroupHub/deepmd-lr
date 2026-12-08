@@ -245,9 +245,7 @@ def _owned_charges(model, features, rot_mat, node_type, n_owned: int) -> torch.T
 
 def _on_nodes(owned_values: torch.Tensor, part: Partition) -> torch.Tensor:
     """Per-owned-atom values on the partition's node axis, zero on ghosts."""
-    out = torch.zeros(
-        part.n_node, dtype=owned_values.dtype, device=owned_values.device
-    )
+    out = torch.zeros(part.n_node, dtype=owned_values.dtype, device=owned_values.device)
     out[: part.n_owned] = owned_values.detach()
     return out
 
@@ -799,9 +797,7 @@ def _launch_one(run: _Run, part: Partition, device, found, charge_spin) -> _Laun
             # Merged: the lower stops after the atomic energies and leaves
             # their backward to wait for the charge response.
             deferred = (
-                stack.enter_context(local._deferring_backward())
-                if run.merged
-                else None
+                stack.enter_context(local._deferring_backward()) if run.merged else None
             )
             out = local.forward_common_lower_graph(
                 node_type,

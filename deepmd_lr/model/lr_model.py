@@ -418,9 +418,7 @@ def _run_backbone(model, graph, atype_flat, charge_spin):
     """
     descriptor = backbone(model).descriptor
     kwargs = (
-        {"charge_spin": charge_spin}
-        if backbone(model).supports_charge_spin
-        else {}
+        {"charge_spin": charge_spin} if backbone(model).supports_charge_spin else {}
     )
     return descriptor.call_graph(
         graph,
@@ -671,9 +669,7 @@ class LongRangeEnergyModel(EnergyModel):
     def has_long_range(self) -> bool:
         """Whether a long-range term is configured. Without one this model is
         exactly the standard energy model."""
-        return (
-            self.charge_fitting is not None and self.long_range_energy is not None
-        )
+        return self.charge_fitting is not None and self.long_range_energy is not None
 
     @property
     def has_multipoles(self) -> bool:
@@ -2545,9 +2541,7 @@ class LongRangeEnergyModel(EnergyModel):
                 RECIPROCAL_KEY: self.long_range_energy.serialize(),
             }
             if self.has_multipoles:
-                data[LONG_RANGE_KEY][MULTIPOLE_KEY] = (
-                    self.multipole_fitting.serialize()
-                )
+                data[LONG_RANGE_KEY][MULTIPOLE_KEY] = self.multipole_fitting.serialize()
             if self.trained_charge_filter is not None:
                 data[LONG_RANGE_KEY]["charge_filter"] = list(self.trained_charge_filter)
             if self.charge_shield is not None:

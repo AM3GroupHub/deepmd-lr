@@ -1452,9 +1452,7 @@ class TestCluster:
         from deepmd_lr.nvalchemi import build_evaluator, read_structure
 
         coord, atype, _ = cluster()
-        atoms = Atoms(
-            ["O", "H", "H"] * (len(atype) // 3), positions=coord, pbc=False
-        )
+        atoms = Atoms(["O", "H", "H"] * (len(atype) // 3), positions=coord, pbc=False)
         ase.io.write(tmp_path / "cluster.extxyz", atoms)
         read = read_structure(tmp_path / "cluster.extxyz")
         assert read.pbc.tolist() == [False] * 3
