@@ -24,8 +24,8 @@ second moment, its energy in a potential :math:`\tfrac12 Q:\nabla\nabla\phi`.
 With no dipole and no quadrupole this is the charge term, number for number.
 
 ``ewald`` sums explicit k-vectors; ``pme`` uses nvalchemiops' multipole mesh
-sum with a finer mesh (:func:`multipole_mesh`). We supply the charge term's
-k-grid to correct nvalchemiops 0.5.0's inverse-cell transpose in tilted cells.
+sum with a finer mesh (:func:`multipole_mesh`), on the charge term's k-grid,
+which ``set_k_vectors`` fixes for a cell.
 Slabs add :func:`slab_multipole_correction`; isolated systems use the pair
 sum in :mod:`deepmd_lr.lr.multipole_pairs`. See ``docs/multipoles.md`` for
 mesh convergence measurements and configuration.

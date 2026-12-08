@@ -9,7 +9,7 @@ CUDA 13; deepmd-kit 3.2.0 requires `torch==2.11.0.*`.
 pip install --index-url https://download.pytorch.org/whl/cu130 "torch==2.11.0+cu130"
 pip install "deepmd-kit==3.2.0"
 pip install "e3nn>=0.5.9" "vesin[torch]" mpich                    # deepmd's torch-path extras
-pip install "nvalchemi-toolkit-ops>=0.5.0" "warp-lang>=1.16.0"    # the PME engine
+pip install "nvalchemi-toolkit-ops>=0.6.0" "warp-lang>=1.16.0"    # the PME engine
 pip install "dpdata>=0.2.7" "ase>=3.29" pytest pytest-cov ruff     # data, MD, dev tools
 pip install -e . --no-deps                                        # from the repository root
 ```
