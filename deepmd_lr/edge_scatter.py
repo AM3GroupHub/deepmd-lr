@@ -1,14 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Forces and the virial from one gradient on the edge vectors.
+"""Scatter an edge-energy gradient using DeePMD-kit's force/virial operators.
 
-Everything this package differentiates through the descriptor -- the atomic
-energies, the charges, the moments -- depends on the positions through the
-edge vectors of a neighbour graph alone. One backward onto those vectors is
-therefore enough for the force and the virial of any sum of such terms, and
-DeePMD-kit already has the operator that turns that gradient into them. This
-module is the one place that picks it: the fused CUDA scatter when the graph
-carries its CSR views and nothing has to be differentiated again, the
-array-API scatter otherwise (training, a graph without the views, a CPU).
+Use the fused operator for inference with CSR views; retain the array-API
+autograd path for training and graphs without those views.
 """
 
 from typing import (
@@ -39,29 +33,13 @@ def scatter_edge_gradient(
     *,
     differentiable: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The force on every node and the virial of every frame from ``g_e``,
-    the gradient of an energy with respect to ``graph.edge_vec``.
+    """Return node forces ``(n_cap, 3)`` and frame virials ``(nf, 3, 3)``.
 
-    Parameters
-    ----------
-    g_e
-        ``(E, 3)``, in the dtype of ``graph.edge_vec``.
-    graph
-        The ``NeighborGraph`` the energy was evaluated on. An edge vector is
-        ``r_src - r_dst``, so an edge pulls its two ends by ``-g_e`` and
-        ``+g_e``, and deforms with the cell as its vector does.
-    n_cap
-        Nodes on the graph's node axis.
-    differentiable
-        Whether the result is differentiated again (training): the array-API
-        scatter keeps the graph, the fused operator does not.
-
-    Returns
-    -------
-    force
-        ``(n_cap, 3)``: minus the gradient with respect to the nodes.
-    virial
-        ``(nf, 3, 3)``, in DeePMD-kit's ``energy_derv_c_redu`` convention.
+    ``g_e = dE/d(graph.edge_vec)`` has shape ``(E, 3)`` and the vectors'
+    dtype. With ``edge_vec = r_src - r_dst``, each edge contributes ``-g_e``
+    to its source and ``+g_e`` to its destination. The virial follows
+    DeePMD-kit's ``energy_derv_c_redu`` convention. ``differentiable=True``
+    preserves the graph for training's second backward.
     """
     views = (
         graph.destination_order,

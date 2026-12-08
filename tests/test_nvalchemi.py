@@ -1618,12 +1618,11 @@ class TestBackboneCapture:
 
     @staticmethod
     def _run(model, c, a, cl, devices, *, force_fallback=False, **kw):
-        import deepmd_lr.nvalchemi.driver as DRV
-
-        original = DRV._usable_capture
-        if force_fallback:
-            DRV._usable_capture = lambda captured: False
-        try:
+        with pytest.MonkeyPatch.context() as patch:
+            if force_fallback:
+                patch.setattr(
+                    type(model), "_usable", staticmethod(lambda captured: None)
+                )
             ev = DistributedEvaluator(model, a, cl, devices=devices, **kw)
             energy, forces = ev(c)
             return (
@@ -1633,8 +1632,6 @@ class TestBackboneCapture:
                 ev.results,
                 ev,
             )
-        finally:
-            DRV._usable_capture = original
 
     def test_capture_is_taken_on_every_partition(self):
         import deepmd_lr.nvalchemi.driver as DRV

@@ -62,6 +62,7 @@ from deepmd_lr.fitting.charge import (
 )
 from deepmd_lr.model.lr_model import (
     _is_compressed,
+    _leading,
     _run_backbone,
     _symmetric_strain,
     gate_margin,
@@ -152,7 +153,7 @@ class _Run:
     #: How many neighbour shells an atom's output reaches (1 for DPA4C).
     hops: int = 1
     #: One backward per partition for the short-range and the charge-response
-    #: force together (:func:`_merges_backward`).
+    #: force together, in long-range inference.
     merged: bool = False
     #: Whether the graph lower returns a force and a virial of its own even
     #: when its backward is deferred: the short-contact term's.
@@ -233,26 +234,12 @@ def device_replicas(model, devices) -> dict:
     return replicas
 
 
-def _usable_capture(captured) -> bool:
-    """Whether the capture can carry the charge response.
-
-    An ``edge_vec`` that does not require grad means the energy path did not
-    route through the graph lower, so there is nothing to differentiate and
-    the backbone must be run again -- the same guard the serial path applies.
-    """
-    return bool(captured) and captured["edge_vec"].requires_grad
-
-
-def _owned(values, n_owned: int):
-    return None if values is None else values[:n_owned]
-
-
 def _owned_charges(model, features, rot_mat, node_type, n_owned: int) -> torch.Tensor:
     """The charge head on the owned nodes alone, ``(n_owned,)``: a ghost's
     charge is its owner's to predict, and a head run on every node spends on
     the ghosts what it spends on the atoms."""
     return model.raw_charges(
-        features[:n_owned], _owned(rot_mat, n_owned), node_type[:n_owned]
+        features[:n_owned], _leading(rot_mat, n_owned), node_type[:n_owned]
     )
 
 
@@ -282,7 +269,7 @@ def charges_from_capture(model, captured, node_type, n_owned: int):
     envelope = model.charge_envelope(
         node_type, captured["edge_index"], captured["edge_vec"], captured["edge_mask"]
     )
-    return raw, _owned(envelope, n_owned), None
+    return raw, _leading(envelope, n_owned), None
 
 
 def partition_charges(model, graph, node_type, n_owned: int, charge_spin=None):
@@ -295,21 +282,13 @@ def partition_charges(model, graph, node_type, n_owned: int, charge_spin=None):
     correctly by whichever partition owns it. The projection is not applied:
     it is a global constraint, handled once the partitions are assembled.
     """
-    if _is_compressed(model):
-        # Compressed inference is defined only on the captured route: this
-        # second pass would run the uncompressed math on a CSR-less graph
-        # while the model still claims to be compressed.
-        raise RuntimeError(
-            "the fallback charge pass was reached on a compressed model; the "
-            "shared-backbone capture should have been taken. Check "
-            "DP_CUDA_INFER (it must be exactly 1)."
-        )
+    model._refuse_compressed_fallback()
     features, rot_mat = _run_backbone(model, graph, node_type, charge_spin)
     raw = _owned_charges(model, features, rot_mat, node_type, n_owned)
     envelope = model.charge_envelope(
         node_type, graph.edge_index, graph.edge_vec, graph.edge_mask
     )
-    return raw, _owned(envelope, n_owned)
+    return raw, _leading(envelope, n_owned)
 
 
 def partition_graph(
@@ -508,7 +487,7 @@ def evaluate_partitioned(
         pageable upload per call; ``cell`` may likewise be a device tensor.
     merge_backward
         Take the short-range and the charge-response force in one backward
-        pass per partition (:func:`_merges_backward`): the same total force
+        pass per partition during long-range inference: the same total force
         and virial for one descriptor backward fewer. The two are then not
         told apart: ``force_charge_response`` and ``virial_charge_response``
         are absent from the result, and ``force`` and ``virial`` are the
@@ -722,7 +701,7 @@ def _prepared(
         virial=virial,
         envelope=envelope,
         hops=receptive_hops(model) or 1,
-        merged=merge_backward and _merges_backward(model),
+        merged=merge_backward and long_range and not model.training,
         lower_adds=getattr(model, "zbl", None) is not None,
         dipole=_moment_buffer(model, 1, n_atoms, (3,), dtype, home),
         quadrupole=_moment_buffer(model, 2, n_atoms, (3, 3), dtype, home),
@@ -736,26 +715,6 @@ def _moment_buffer(model, degree: int, n_atoms: int, shape, dtype, device):
     if head is None or head.lmax < degree:
         return None
     return torch.zeros((n_atoms, *shape), dtype=dtype, device=device)
-
-
-def _merges_backward(model) -> bool:
-    """Whether one backward can serve both forces of ``model``.
-
-    DeePMD-kit's graph lower differentiates the short-range energy itself,
-    before the long-range term exists; the charge-response force then needs a
-    second backward through the same descriptor. The model's lower can leave
-    that backward to its caller instead
-    (``LongRangeEnergyModel._deferring_backward``): the partition then
-    differentiates ``sum_i E_i + sum_j dE/dq_j raw_j`` once, onto the edge
-    vectors, and DeePMD-kit's edge scatter assembles the force and the virial
-    (:func:`~deepmd_lr.edge_scatter.scatter_edge_gradient`). That holds for a
-    compressed descriptor, whose operators carry their own backward, and with
-    a ``zbl`` block, whose terms the lower adds as values, and at any
-    ``DP_CUDA_INFER`` level: the deferring lower is the autograd one, and the
-    fused energy/force operators of level 2 serve no long-range model anyway
-    (they give the charge head no descriptor to read).
-    """
-    return model.has_long_range and not model.training
 
 
 def _launch(run: _Run, charge_spin) -> list[_Launched]:
@@ -868,7 +827,7 @@ def _launch_one(run: _Run, part: Partition, device, found, charge_spin) -> _Laun
         # the capture cannot carry the gradient.
         raw = envelope = contacts = cap_edge_vec = None
         if run.long_range:
-            if _usable_capture(captured):
+            if local._usable(captured) is not None:
                 raw, envelope, contacts = charges_from_capture(
                     local, captured, node_type, part.n_owned
                 )
@@ -902,7 +861,7 @@ def _partition_moments(model, captured, node_type, n_owned: int):
     """The owned atoms' dipoles and quadrupoles from the captured backbone,
     attached to the partition's graph and zero on the types the charge head
     excludes."""
-    if not _usable_capture(captured) or "equivariant" not in captured:
+    if model._usable(captured) is None or "equivariant" not in captured:
         raise NotImplementedError(
             "a model with a multipole head needs the shared backbone capture, "
             "but this partition's forward did not give one"

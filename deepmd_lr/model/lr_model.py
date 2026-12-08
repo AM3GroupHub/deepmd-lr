@@ -1108,14 +1108,9 @@ class LongRangeEnergyModel(EnergyModel):
     def _fitting_owned_nodes(self, n_owned: int) -> Iterator[None]:
         """Evaluate the energy head on the leading ``n_owned`` nodes alone.
 
-        DeePMD-kit's graph forward runs the fitting net on every node and
-        zeroes afterwards the rows its caller does not own. A partition's
-        ghosts are nodes too -- 45 % more of them at 1,956,864 atoms on two
-        devices -- and a node's share of a step is mostly its heads. So for
-        the duration of one lower call the head is given the owned rows of
-        the descriptor's output, and the ghosts' rows of its result are the
-        zeros the mask would have made of them. The descriptor still covers
-        every node: a message-passing one reads its ghosts' states.
+        Pad the result with zeros for ghosts, whose energies the lower's
+        reduction excludes. The descriptor still covers every node because
+        message passing reads ghost states; only the fitting work is reduced.
         """
         fitting = backbone(self).fitting_net
         unhooked = fitting.call_graph
@@ -1157,20 +1152,13 @@ class LongRangeEnergyModel(EnergyModel):
     def _deferring_backward(self) -> Iterator[dict]:
         """Ask the graph lower to leave the energy's backward to the caller.
 
-        DeePMD-kit's lower differentiates the short-range energy as soon as it
-        has it, which is before the long-range term exists: the charge
-        response then costs a second backward through the same descriptor.
-        Inside this context the lower stops after the atomic energies
-        (:meth:`_lower_deferred`) and fills the yielded dict with the reduced
-        energy, still attached, and the graph whose ``edge_vec`` is its leaf.
-        Whoever holds the context adds what else depends on that leaf -- the
-        charges times ``dE/dq``, the moments, an attached envelope -- and
-        differentiates the sum once
-        (:func:`~deepmd_lr.edge_scatter.scatter_edge_gradient`).
+        ``_lower_deferred`` fills the yielded dict with the attached reduced
+        energy, its graph and node capacity. The caller adds the long-range
+        response and differentiates once onto ``graph.edge_vec``, then uses
+        ``scatter_edge_gradient`` for forces and virials.
 
-        The dict stays empty where the lower was not reached or could not
-        defer (an atomic virial, a spin): the caller then has the lower's own
-        force, as before.
+        An empty dict means the lower was not reached or could not defer
+        (an atomic virial or a spin); its own derivatives then apply.
         """
         deferred: dict = {}
         previous, self._deferred = self._deferred, deferred
@@ -1907,15 +1895,14 @@ class LongRangeEnergyModel(EnergyModel):
                 "no periodic images, but the frame has a cell. A model trained "
                 "with method 'isolated' runs on systems with no periodic axis."
             )
-        with contextlib.ExitStack() as stack:
-            captured = stack.enter_context(self._capturing_backbone(atype))
-            # With a long-range term the lower leaves its backward to
-            # `_long_range`, which differentiates both energies at once.
-            deferred = (
-                stack.enter_context(self._deferring_backward())
+        with (
+            self._capturing_backbone(atype) as captured,
+            (
+                self._deferring_backward()
                 if self.has_long_range
-                else None
-            )
+                else contextlib.nullcontext(None)
+            ) as deferred,
+        ):
             short_range = super().forward(
                 coord,
                 atype,
