@@ -563,6 +563,24 @@ is decided by the order in which the work is queued:
   the system per device where it was all of it. A partition on the gather
   device is sent nothing.
 
+Measured on H200s: water at 1,956,864 atoms, compressed, ms per MD step with
+nothing logged inside the timed window (short-range, long-range, and
+long-range with Born tensors):
+
+| | 1 GPU | 2 GPUs, queued as before | queued in this order | and the heads on the owned atoms |
+|---|---:|---:|---:|---:|
+| short-range | 99.4 | 64.3 | 61.7 | 55.6 |
+| long-range | 119.2 | 107.9 | 78.3 | 71.1 |
+| with Born tensors | 156.2 | 128.5 | 98.8 | 91.5 |
+
+Two GPUs now return 1.7 to 1.8 times the speed of one, where the long-range
+cases returned 1.1 to 1.2. A device spends 14.6 ms of the long-range step on
+its neighbour list, 19.8 ms on the forward and 24.3 ms on the backward; the
+reciprocal sum on the gather device, 11.8 ms, is the part that does not
+divide. Two devices reproduce one to float32 noise (2e-5 eV/Å on the forces).
+A re-partition on that cluster's CPUs went from 5.3 s to 1.05 s, and a
+1500-step long-range run paid for four of them, one every 340 steps or so.
+
 ## What the driver returns
 
 `DistributedEvaluator` accepts a torch tensor (including one mutated in place
