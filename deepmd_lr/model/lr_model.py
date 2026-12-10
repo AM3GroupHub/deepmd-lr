@@ -66,10 +66,10 @@ from deepmd.dpmodel.utils.neighbor_graph import (
 from deepmd.dpmodel.utils.neighbor_graph.derivatives import (
     edge_force_virial,
 )
-from deepmd.kernels.cuda.edge_force_virial import (
+from deepmd.pt_expt.kernels.edge_force_virial import (
     frame_scalar_sum,
 )
-from deepmd.kernels.utils import (
+from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
 )
 from deepmd.pt_expt.descriptor import (
@@ -377,7 +377,7 @@ def _bridged_atomic_model(data: dict) -> Any:
 
 def _kernel_available() -> bool:
     """Whether ``deepmd::dpa4c_graph_compress`` is registered in this process."""
-    from deepmd.kernels.cuda.dpa4c.graph_compress import (
+    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
         op_available,
     )
 

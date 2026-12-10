@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import torch
 from deepmd.dpmodel.utils.neighbor_graph import NeighborGraph, attach_edge_csr
-from deepmd.kernels.cuda.dpa4c.graph_compress import op_available
-from deepmd.kernels.utils import cuda_infer_level
+from deepmd.pt_expt.kernels.dpa4c.graph_compress import op_available
+from deepmd.pt_expt.kernels.utils import cuda_infer_level
 from deepmd.pt_expt.model.get_model import get_model
 from deepmd.pt_expt.utils.canonical_graph import canonical_graph_from_neighbor_graph
 from deepmd.pt_expt.utils.env import DEVICE

@@ -13,13 +13,13 @@ import torch
 from deepmd.dpmodel.utils.neighbor_graph.derivatives import (
     edge_force_virial,
 )
-from deepmd.kernels.cuda.edge_force_virial import (
+from deepmd.pt_expt.kernels.edge_force_virial import (
     edge_force_virial as fused_edge_force_virial,
 )
-from deepmd.kernels.cuda.edge_force_virial import (
+from deepmd.pt_expt.kernels.edge_force_virial import (
     op_available as fused_scatter_available,
 )
-from deepmd.kernels.utils import (
+from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
 )
 

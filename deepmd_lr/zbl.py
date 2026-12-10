@@ -62,13 +62,13 @@ from deepmd.dpmodel.model.edge_transform_output import node_ownership_mask
 from deepmd.dpmodel.utils.neighbor_graph.derivatives import edge_force_virial
 from deepmd.dpmodel.utils.neighbor_graph.graph import frame_id_from_n_node
 from deepmd.dpmodel.utils.neighbor_graph.segment import segment_sum
-from deepmd.kernels.cuda.edge_force_virial import (
+from deepmd.pt_expt.kernels.edge_force_virial import (
     edge_force_virial as fused_edge_force_virial,
 )
-from deepmd.kernels.cuda.edge_force_virial import (
+from deepmd.pt_expt.kernels.edge_force_virial import (
     op_available as fused_scatter_available,
 )
-from deepmd.kernels.utils import cuda_infer_level
+from deepmd.pt_expt.kernels.utils import cuda_infer_level
 
 try:
     import warp as wp
