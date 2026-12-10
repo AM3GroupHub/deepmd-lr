@@ -3,7 +3,7 @@
 A charge head on the shared DPA4C descriptor and a reciprocal-space Ewald/PME
 term from `nvalchemi-toolkit-ops`, trained jointly with the short-range model.
 It registers through DeePMD-kit's `deepmd.pt_expt` entry point and works with
-stock `deepmd-kit==3.2.0`.
+stock `deepmd-kit==3.2.1`.
 
 On the periodic water benchmark the joint model improves the force RMSE
 **4.9×** over the local baseline ([training](docs/training.md)). The

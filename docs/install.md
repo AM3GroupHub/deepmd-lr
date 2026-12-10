@@ -3,11 +3,11 @@
 Use Python 3.11–3.13. Install the dependencies first and the package last,
 without them, so pip does not replace a chosen CUDA build of torch or
 DeePMD-kit. The recipe is for the tested aarch64 GB10 environment with
-CUDA 13; deepmd-kit 3.2.0 requires `torch==2.11.0.*`.
+CUDA 13; deepmd-kit 3.2.1 requires `torch==2.11.0.*`.
 
 ```bash
 pip install --index-url https://download.pytorch.org/whl/cu130 "torch==2.11.0+cu130"
-pip install "deepmd-kit==3.2.0"
+pip install "deepmd-kit==3.2.1"
 pip install "e3nn>=0.5.9" "vesin[torch]" mpich                    # deepmd's torch-path extras
 pip install "nvalchemi-toolkit-ops>=0.6.0" "warp-lang>=1.16.0"    # the PME engine
 pip install "dpdata>=0.2.7" "ase>=3.29" pytest pytest-cov ruff     # data, MD, dev tools

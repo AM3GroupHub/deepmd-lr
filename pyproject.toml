@@ -11,7 +11,7 @@ requires-python = ">=3.11,<3.14"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-    "deepmd-kit==3.2.0",
+    "deepmd-kit==3.2.1",
     "nvalchemi-toolkit-ops>=0.6.0",
     "torch>=2.11.0",
     # `deepmd_lr.ase` is built on ASE's Calculator, and the partitioned
