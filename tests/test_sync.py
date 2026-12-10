@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def compressed_available() -> bool:
-    from deepmd.kernels.cuda.dpa4c.graph_compress import op_available
+    from deepmd.pt_expt.kernels.dpa4c.graph_compress import op_available
 
     return bool(op_available())
 

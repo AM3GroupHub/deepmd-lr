@@ -30,10 +30,10 @@ from deepmd.pt_expt.utils.env import DEVICE
 
 from deepmd_lr.model.lr_model import LongRangeEnergyModel
 
+from .test_bridging import contact_frame
 from .test_dpa4 import roughened
 from .test_joint_model import DESCRIPTOR, DT, FITTING, LONG_RANGE, build, frame
 from .test_multipole_model import config as multipole_config
-from .test_zbl import BLOCK, contact_frame
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the model runs on GPU"
@@ -42,14 +42,14 @@ pytestmark = pytest.mark.skipif(
 KEYS = ("energy", "force", "virial", "charge")
 
 
-def with_zbl():
+def with_bridging():
     cfg = {
         "type": "dp_lr",
         "type_map": ["O", "H"],
         "descriptor": copy.deepcopy(DESCRIPTOR),
         "fitting_net": copy.deepcopy(FITTING),
         "long_range": copy.deepcopy(LONG_RANGE),
-        "zbl": copy.deepcopy(BLOCK),
+        "bridging_method": "zbl",
     }
     return get_model(cfg).eval()
 
@@ -139,10 +139,9 @@ class TestSerialForward:
 
     @pytest.mark.parametrize("training", [False, True])
     def test_with_a_short_contact_term(self, monkeypatch, training):
-        """In inference the envelope is a plain weight from a list of
-        contacts, in training a function of every edge: either way the
-        short-range energy it weighs rides the merged backward."""
-        model = roughened(with_zbl()).train(training)
+        """DeePMD-kit's bridged composition and the charge shield, a function
+        of every edge: both ride the merged backward."""
+        model = roughened(with_bridging()).train(training)
         out, lower = both_routes(model, monkeypatch, *contact_frame())
         assert lower == {True: 0, False: 1}
         assert_same(out[True], out[False], KEYS)
@@ -223,11 +222,10 @@ class TestEvaluator:
 
     @pytest.mark.parametrize("n", [1, 2, 4])
     def test_a_short_contact_term_merges_too(self, n):
-        """The lower adds the term's own force as a value; everything else
-        comes from the one merged backward."""
+        """A bridged composition merges like a plain model."""
         from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
 
-        model = roughened(with_zbl())
+        model = roughened(with_bridging())
         coord, atype, cell = self.host(self.crowded())
         out = {
             merged: to_numpy(

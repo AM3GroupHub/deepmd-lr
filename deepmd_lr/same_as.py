@@ -222,22 +222,41 @@ def _validated_charge_owner(
             f"branch {key!r}: alpha differs from {owner!r}. One charge head "
             "serves one Coulomb split."
         )
-    if _zbl_window(base) != _zbl_window(branch):
+    if _short_contacts(base) != _short_contacts(branch):
         raise ValueError(
-            f"branch {key!r}: its `zbl` block differs from {owner!r}'s. The "
-            "short-contact envelope multiplies the shared charge head's "
-            "output, and one head has one envelope; write the same `zbl` "
-            "block on both branches, or on neither."
+            f"branch {key!r}: the windows across which its charges are "
+            "switched off (`long_range.charge_shield`, or the contact clamp "
+            f"of `bridging_method`) are set otherwise than {owner!r}'s. One "
+            "charge head has one rule for them; write the same on both "
+            "branches."
         )
 
 
-def _zbl_window(branch: dict[str, Any]) -> dict | None:
-    """The branch's ``zbl`` block as the model reads it (the default window
-    written out, each pair under one name), or None without the block."""
-    from deepmd_lr.zbl import normalized_settings
+def _short_contacts(branch: dict[str, Any]) -> tuple | None:
+    """What sets a branch's charge windows: ``long_range.charge_shield``,
+    else the contact clamp of a ``bridging_method`` (its fraction and
+    support); None for neither. The potential and its truncation set the
+    energy only.
 
-    block = branch.get("zbl")
-    return None if block is None else normalized_settings(block)
+    Each branch records its own data edges (DeePMD-kit keeps the contact
+    clamp branch-local), so the same rule gives each branch the windows of
+    its own data, as its descriptor reads them.
+    """
+    from deepmd.utils.bridging import (
+        DEFAULT_CLAMP,
+        DEFAULT_SUPPORT,
+    )
+
+    shield = (branch.get("long_range") or {}).get("charge_shield")
+    if shield is not None:
+        return ("charge_shield", tuple(float(r) for r in shield))
+    if str(branch.get("bridging_method") or "none").lower() == "none":
+        return None
+    clamp = branch.get("bridging_clamp", DEFAULT_CLAMP)
+    if clamp is None:
+        return None
+    support = int(branch.get("bridging_support", DEFAULT_SUPPORT))
+    return ("contact_clamp", float(clamp), support)
 
 
 def groups(model_dict: dict[str, Any]) -> dict[str, list[str]]:
@@ -444,7 +463,9 @@ def _check_link_keys(key: str, base_key: str, branch: dict[str, Any]) -> None:
 _POOLED: dict[int, list[Any]] = {}
 
 
-def pool(data: Any, nbatches: int, sample: Any, **kwargs: Any) -> list:
+def pool(
+    data: Any, nbatches: int, sample: Any, *args: Any, **kwargs: Any
+) -> list:
     """Sample a data system, or its whole group when it belongs to one.
 
     Concatenating the per-system sample lists is indistinguishable from having
@@ -459,8 +480,10 @@ def pool(data: Any, nbatches: int, sample: Any, **kwargs: Any) -> list:
     """
     group = _POOLED.get(id(data))
     if group is None:
-        return sample(data, nbatches, **kwargs)
-    return [s for system in group for s in sample(system, nbatches, **kwargs)]
+        return sample(data, nbatches, *args, **kwargs)
+    return [
+        s for system in group for s in sample(system, nbatches, *args, **kwargs)
+    ]
 
 
 def _require_shared_descriptor(wrapper: Any, owner: str, key: str) -> None:
@@ -545,12 +568,52 @@ def install() -> None:
     _wrap_trainer_init(_training.Trainer)
 
 
+def _lend_type_map(model_config: dict[str, Any]) -> list[str]:
+    """Give every ``same_as`` link the run's ``type_map`` for the length of
+    DeePMD-kit's own preprocessing, and return the links' keys.
+
+    DeePMD-kit requires each branch of ``model_dict`` to name the same
+    ``type_map`` and checks it before a link has been expanded, when a link
+    holds its ``long_range`` block and nothing else. A link has its base's
+    ``type_map`` by definition, and all branches share one, so any branch's
+    reference will do: a link with a base this module is about to refuse
+    still reaches that refusal.
+    """
+    model_dict = model_config.get("model_dict")
+    if not isinstance(model_dict, dict):
+        return []
+    shared = next(
+        (
+            branch["type_map"]
+            for branch in model_dict.values()
+            if isinstance(branch, dict) and "type_map" in branch
+        ),
+        None,
+    )
+    lent = []
+    for key, branch in model_dict.items():
+        if isinstance(branch, dict) and branch.get(SAME_AS_KEY):
+            if "type_map" not in branch and shared is not None:
+                branch["type_map"] = copy.deepcopy(shared)
+                lent.append(key)
+    return lent
+
+
 def _wrap_preprocess(module: Any) -> None:
     """Expand ``same_as`` right after upstream resolves ``shared_dict``."""
     original = module.preprocess_shared_params
 
     def preprocess_shared_params(model_config: dict[str, Any]) -> tuple:
+        lent = _lend_type_map(model_config)
         model_config, shared_links = original(model_config)
+        # Back to what the user wrote: a link stays out of `shared_links`
+        # (see `expand_same_as`) and carries no key of its own but its block.
+        for key in lent:
+            model_config["model_dict"][key].pop("type_map", None)
+        for shared in shared_links.values():
+            shared["links"] = [
+                link for link in shared["links"] if link["model_key"] not in lent
+            ]
         expand_same_as(model_config)
         return model_config, shared_links
 
@@ -644,8 +707,10 @@ def _wrap_stat_input(training: Any) -> None:
     """
     original = training.make_stat_input
 
-    def make_stat_input(data: Any, nbatches: int, **kwargs: Any) -> list:
-        return pool(data, nbatches, original, **kwargs)
+    def make_stat_input(
+        data: Any, nbatches: int, *args: Any, **kwargs: Any
+    ) -> list:
+        return pool(data, nbatches, original, *args, **kwargs)
 
     make_stat_input.__doc__ = original.__doc__
     training.make_stat_input = make_stat_input

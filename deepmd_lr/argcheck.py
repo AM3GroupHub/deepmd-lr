@@ -38,6 +38,7 @@ from deepmd_lr.lr.term import (
 )
 from deepmd_lr.model.lr_model import (
     _LEGACY_RECIPROCAL_KEY,
+    _RETIRED_ZBL_KEY,
     LONG_RANGE_KEY,
     MODEL_TYPE,
     RECIPROCAL_KEY,
@@ -45,12 +46,6 @@ from deepmd_lr.model.lr_model import (
 from deepmd_lr.same_as import (
     CHARGE_SAME_AS_KEY,
     SAME_AS_KEY,
-)
-from deepmd_lr.zbl import (
-    DEFAULT_WINDOW as DEFAULT_ZBL_WINDOW,
-)
-from deepmd_lr.zbl import (
-    ZBL_KEY,
 )
 
 
@@ -140,10 +135,20 @@ def dp_lr_model_args() -> Argument:
                     "same alpha; `same_as` links of either branch follow it."
                 ),
             ),
-            _zbl_args(),
-            # DeePMD-kit's own short-contact keys, for a DPA4 descriptor:
-            # `bridging_method`, `bridging_r_inner`, `bridging_r_outer`.
+            # DeePMD-kit's own short-contact keys, for DPA4C and DPA4:
+            # `bridging_method` and its `bridging_*` options.
             *_bridging_method_args(),
+            Argument(
+                _RETIRED_ZBL_KEY,
+                [dict, None],
+                optional=True,
+                default=None,
+                doc=(
+                    "Removed. Short contacts are DeePMD-kit's "
+                    "`bridging_method` now; the model refuses this block and "
+                    "says what to write instead."
+                ),
+            ),
             _long_range_args(),
         ],
         doc=(
@@ -151,51 +156,6 @@ def dp_lr_model_args() -> Argument:
             "(PME or Ewald via nvalchemi-toolkit-ops, or the isolated term for "
             "systems without a cell). Without a `long_range` block it is "
             "exactly the standard energy model."
-        ),
-    )
-
-
-def _zbl_args() -> Argument:
-    """The optional ``zbl`` block: short contacts handed over to ZBL."""
-    window = Argument(
-        "window",
-        [list[float], None],
-        optional=True,
-        default=list(DEFAULT_ZBL_WINDOW),
-        doc=(
-            "`[x_lo, x_hi]` in units of a pair's covalent-radius sum (ASE "
-            "radii), for every pair of elements: the full ZBL repulsion "
-            "below `x_lo`, none above `x_hi`, a C2 switch between, and the "
-            "network switched off across the same range. The default sits "
-            "below a bond; `x_hi` must stay at or below the shortest contact "
-            "in the training data, which is checked when training starts. "
-            "`null` gives no pair a window but those in `pairs`."
-        ),
-    )
-    pairs = Argument(
-        "pairs",
-        dict,
-        optional=True,
-        default={},
-        doc=(
-            'A window of their own for single pairs, `{"O-O": [1.5, 1.75]}`, '
-            "in the same units: for a pair whose shortest contact in the "
-            "data is far from a bond length (two oxygens of water), or "
-            "shorter than the default allows."
-        ),
-    )
-    return Argument(
-        ZBL_KEY,
-        dict,
-        [window, pairs],
-        optional=True,
-        default=None,
-        doc=(
-            "Screened nuclear (ZBL) repulsion for pairs closer than the data "
-            "the model was fitted to, with the network switched off there. "
-            "Absent, the model has none; `{}` places a window below every "
-            "bond from the covalent radii. It holds no weights, so a trained "
-            "model can be given one afterwards (`model.set_zbl`). DPA4C only."
         ),
     )
 
@@ -442,13 +402,14 @@ def _long_range_args() -> Argument:
         [list[float], None],
         optional=True,
         default=None,
-        doc="[r_lo, r_hi] in angstrom, or null. With `bridging_method` (DPA4) "
-        "an atom's charge is switched off at a short contact: weighted by the "
-        "product over its neighbours of a C2 step from 0 at r_lo to 1 at r_hi, "
-        "inside the total-charge projection, so the other atoms carry the "
-        "total. By default the radii are `bridging_r_inner` and "
-        "`bridging_r_outer`; give this key to choose others, or to shield the "
-        "charges of a model without bridging.",
+        doc="[r_lo, r_hi] in angstrom, or null. An atom's charge is switched "
+        "off at a short contact: weighted by the product over its neighbours "
+        "of a C2 step from 0 at r_lo to 1 at r_hi, inside the total-charge "
+        "projection, so the other atoms carry the total. By default a model "
+        "with `bridging_method` uses, for each pair of elements, the window "
+        "across which DeePMD-kit's contact clamp freezes what the descriptor "
+        "reads, and a model without it shields nothing; give this key for "
+        "one window of your own, with or without bridging.",
     )
     charge_head_only = Argument(
         "train_charge_head_only",

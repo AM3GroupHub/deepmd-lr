@@ -84,8 +84,7 @@ Z_i  +=  sum_j d mu_j / d r_i
   passing. The added response sums to zero over the atoms.
 - Quadrupoles add nothing to `Z`.
 - The Born loss (`pref_bec`) and field forces include it, also with
-  `charge_shield`.
-- Refused: Born tensors or a field with multipoles and a `zbl` block.
+  [bridging](short-contacts.md) or `charge_shield`.
 
 ## Training and MD
 

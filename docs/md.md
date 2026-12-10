@@ -72,8 +72,8 @@ ev = build_evaluator("model.ckpt.pt", atoms, charge_filter=(3.5e-3, 1.5e-3))
 
 - **A freshly packed box collapses.** The model has no repulsive wall below
   its training contacts. Pre-relax with a classical force field
-  ([below](#relaxing-a-packed-box-first)); a [`zbl`](zbl.md) block guards
-  single contacts only. Relaxations stop with a `RelaxationError` when they
+  ([below](#relaxing-a-packed-box-first)); [bridging](short-contacts.md)
+  guards single contacts only. Relaxations stop with a `RelaxationError` when they
   diverge.
 - **Check conservation with NVE first.** Langevin conserves nothing, and
   neither does a run under a field.

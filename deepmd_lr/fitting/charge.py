@@ -250,8 +250,8 @@ def project_to_total_charge(
         ``None`` means every atom is real. A weight in [0, 1] is taken as it
         is, ``q_i = w_i (raw_i + shift)`` with the shift fixed by the total:
         that is how the short-contact envelope switches an atom's charge off
-        (:mod:`deepmd_lr.zbl`), smoothly and whatever offset the raw charges
-        carry.
+        (:mod:`deepmd_lr.charge_shield`), smoothly and whatever offset the
+        raw charges carry.
 
     Returns
     -------
@@ -290,7 +290,7 @@ def project_to_total_charge(
         and not _known_neutral(total_charge)
     ):
         # A closed envelope cannot carry Q != 0. Fail through non-finite
-        # outputs (as ZBL contact overflow does), without synchronizing CUDA.
+        # outputs, without synchronizing CUDA.
         empty = xp.where(target == 0, empty, xp.full_like(empty, float("nan")))
     shift = xp.where(n_real > 0, (target - current) / safe_n, empty)
 

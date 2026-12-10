@@ -17,7 +17,7 @@ import types
 import numpy as np
 import pytest
 import torch
-from deepmd.kernels.cuda.dpa4c.graph_compress import op_available
+from deepmd.pt_expt.kernels.dpa4c.graph_compress import op_available
 from deepmd.pt_expt.model.get_model import get_model
 from deepmd.pt_expt.utils.env import DEVICE
 

@@ -21,7 +21,6 @@ from deepmd.pt_expt.utils.env import DEVICE
 
 from deepmd_lr.model.lr_model import (
     backbone,
-    gate_margin,
     receptive_hops,
     require_one_hop,
 )
@@ -160,12 +159,12 @@ class TestLocality:
     @pytest.mark.parametrize(
         ("n_blocks", "use_env_seed"), [(1, True), (1, False), (2, True)]
     )
-    def test_bridging_adds_the_gate_margin_and_no_shell(self, n_blocks, use_env_seed):
-        """A neighbour's message is gated by that neighbour's own short
-        contacts. A chain ends ``k`` links away in an atom with a partner
-        inside the bridging window on its far side: the partner is beyond
-        every cutoff of the path, and is felt at the chain's start only with
-        bridging, and only when its atom is the outermost one read."""
+    def test_bridging_adds_no_reach(self, n_blocks, use_env_seed):
+        """DeePMD-kit's contact clamp acts on each pair by itself. A chain
+        ends ``k`` links away in an atom with a partner in a short contact on
+        its far side: the partner is beyond every cutoff of the path, and at
+        the chain's start it is felt as far as any atom is, bridging or
+        not."""
         options = {
             "long_range": False,
             "fitting": "dpa4_ener",
@@ -176,7 +175,6 @@ class TestLocality:
             model = build_dpa4(bridging=bridging, **options)
             hops = receptive_hops(model)
             assert hops == n_blocks + int(use_env_seed)
-            assert gate_margin(model) == (0.8 if bridging else 0.0)
 
             def felt(k, model=model):
                 atype = torch.zeros((1, k + 2), dtype=torch.int64, device=DEVICE)
@@ -193,11 +191,12 @@ class TestLocality:
                         0
                     ].detach()
 
-                return bool((features(0.65) != features(0.67)).any())
+                # Two lengths the descriptor reads as they are: above the
+                # O-O data edge, below which bridging freezes them.
+                return bool((features(1.5) != features(1.6)).any())
 
-            assert felt(hops - 1), bridging  # within the cutoffs either way
-            assert felt(hops) == bridging
-            assert not felt(hops + 1), bridging
+            assert felt(hops - 1), bridging  # within the cutoffs
+            assert not felt(hops), bridging
 
 
 class TestSerial:
@@ -321,10 +320,15 @@ class TestInterfaces:
 
 
 @pytest.mark.parametrize("bridging", [False, True])
-def test_cli_training_checkpoint_and_restart(tmp_path, bridging):
+def test_cli_training_checkpoint_and_restart(tmp_path, monkeypatch, bridging):
     """``dp train`` with the long-range loss on a DPA4 model, the fitting net
     DeePMD-kit pairs with it at its automatic width, and a restart."""
     from deepmd_lr.ase import load_model
+
+    # The model is read back on the CPU, and DeePMD-kit's DPA4 kernels of
+    # level 1 are CUDA only: a model compressed earlier in this process has
+    # left the level there.
+    monkeypatch.setenv("DP_CUDA_INFER", "0")
 
     data = write_dataset(tmp_path)
     coord, atype, _ = frame(n_mol=2, box=8.0)
@@ -370,9 +374,13 @@ def test_cli_training_checkpoint_and_restart(tmp_path, bridging):
     assert type(backbone(model).descriptor).__name__ == "DescrptDPA4"
     out = model(coord.cpu(), atype.cpu(), box=torch.eye(3, dtype=DT).unsqueeze(0) * 8.0)
     assert torch.isfinite(out["force"]).all() and "charge" in out
-    assert (model.charge_shield is not None) == bridging
+    assert model.has_charge_envelope == bridging
     if bridging:
         assert type(model.atomic_model).__name__ == "LinearEnergyAtomicModel"
+        # DeePMD-kit recorded the contacts of the batches it trained on, and
+        # the checkpoint brought them back.
+        clamp = backbone(model).descriptor.contact_clamp
+        assert torch.isfinite(clamp.contacts).any()
     cfg["training"]["numb_steps"] = 3
     inp.write_text(json.dumps(cfg))
     dp_train(str(inp), "--restart", str(checkpoint), cwd=tmp_path)
@@ -485,128 +493,6 @@ def squeezed(r: float):
     return coord, atype, cell
 
 
-class TestBridging:
-    """Short contacts on DPA4: DeePMD-kit's own ZBL bridging for the energy,
-    and a shield on the charges from here."""
-
-    def test_without_a_long_range_term_it_is_deepmd_kits_bridged_model(self):
-        ours = build_dpa4(long_range=False, bridging=True, fitting="dpa4_ener")
-        theirs = build_dpa4(
-            long_range=False, bridging=True, fitting="dpa4_ener", model_type="standard"
-        )
-        assert type(ours).__name__ == "LongRangeEnergyModel"
-        assert type(theirs).__name__ != "LongRangeEnergyModel"
-        assert ours.charge_shield is None
-        for r in (1.0, 0.65, 0.4):
-            a, b = evaluate(ours, *squeezed(r)), evaluate(theirs, *squeezed(r))
-            for key in ("energy", "force", "virial"):
-                assert torch.allclose(a[key], b[key], atol=1e-10), (r, key)
-
-    def test_the_shield_takes_the_bridging_radii(self):
-        model = build_dpa4(bridging=True)
-        assert model.charge_shield.radii == (0.5, 0.8)
-        assert model.has_charge_envelope and model.zbl is None
-        assert not list(model.charge_shield.state_dict())
-
-    @pytest.mark.parametrize("r", [0.499, 0.4])
-    def test_atoms_in_contact_carry_no_charge(self, r):
-        model = build_dpa4(bridging=True)
-        charge = evaluate(model, *squeezed(r))["charge"][0]
-        assert charge[:2].eq(0).all()
-        assert float(charge[2:].abs().max()) > 1e-4
-        assert float(charge.sum()) == pytest.approx(0.0, abs=1e-10)
-
-    def test_beyond_the_window_the_shield_changes_nothing(self):
-        model = build_dpa4(bridging=True)
-        shielded = evaluate(model, *squeezed(0.9))
-        model.set_charge_shield(None)
-        plain = evaluate(model, *squeezed(0.9))
-        for key in ("energy", "force", "charge"):
-            assert torch.allclose(shielded[key], plain[key], atol=1e-10), key
-
-    @pytest.mark.parametrize("r", [1.0, 0.7, 0.6, 0.45])
-    def test_the_force_is_the_gradient_through_the_window(self, r):
-        model = build_dpa4(bridging=True)
-        coord, atype, cell = squeezed(r)
-        force = evaluate(model, coord, atype, cell)["force"][0, 1, 0]
-
-        def displaced(step):
-            moved = coord.clone()
-            moved[0, 1, 0] += step
-            return float(evaluate(model, moved, atype, cell)["energy"].sum())
-
-        assert -derivative(displaced, 2e-4) == pytest.approx(float(force), abs=2e-6)
-
-    def test_the_shield_has_its_own_key(self):
-        cfg_radii = [0.6, 1.0]
-        model = build_dpa4(bridging=True)
-        model.set_charge_shield(cfg_radii)
-        assert evaluate(model, *squeezed(0.6))["charge"][0, :2].eq(0).all()
-        again = BaseModel.deserialize(model.serialize()).to(DEVICE).eval()
-        assert again.charge_shield.radii == (0.6, 1.0)
-        assert type(again.atomic_model).__name__ == "LinearEnergyAtomicModel"
-        a, b = evaluate(model, *squeezed(0.7)), evaluate(again, *squeezed(0.7))
-        for key in ("energy", "force", "charge"):
-            assert torch.allclose(a[key], b[key], atol=1e-10), key
-
-    def test_the_config_key_overrides_the_bridging_radii(self):
-        cfg = {
-            "type": "dp_lr",
-            "type_map": ["O", "H"],
-            "descriptor": copy.deepcopy(DESCRIPTOR),
-            "fitting_net": {**copy.deepcopy(FITTING), "type": "dpa4_ener"},
-            "long_range": {**copy.deepcopy(LONG_RANGE), "charge_shield": [0.7, 0.9]},
-            **BRIDGING,
-        }
-        assert get_model(cfg).charge_shield.radii == (0.7, 0.9)
-        del cfg["bridging_method"]  # a shield without bridging
-        assert get_model(cfg).charge_shield.radii == (0.7, 0.9)
-
-    @pytest.mark.parametrize(
-        ("radii", "message"),
-        [([0.8, 0.5], "r_lo < r_hi"), ([0.5, 9.0], "beyond the cutoff"), (0.5, "r_lo")],
-    )
-    def test_bad_radii_are_refused(self, radii, message):
-        with pytest.raises(ValueError, match=message):
-            build_dpa4().set_charge_shield(radii)
-
-    def test_the_zbl_block_and_bridging_do_not_mix(self):
-        with pytest.raises(ValueError, match="both handle short contacts"):
-            get_model(
-                {
-                    "type": "dp_lr",
-                    "type_map": ["O", "H"],
-                    "descriptor": copy.deepcopy(DESCRIPTOR),
-                    "fitting_net": copy.deepcopy(FITTING),
-                    "zbl": {},
-                    **BRIDGING,
-                }
-            )
-
-    def test_the_schema_takes_the_keys(self):
-        from deepmd.utils.argcheck import normalize
-
-        cfg = {
-            "model": {
-                "type": "dp_lr",
-                "type_map": ["O", "H"],
-                "descriptor": {"type": "dpa4", "rcut": 4.0},
-                "fitting_net": {"type": "dpa4_ener"},
-                "long_range": {
-                    **copy.deepcopy(LONG_RANGE),
-                    "charge_shield": [0.5, 0.8],
-                },
-                **BRIDGING,
-            },
-            "learning_rate": {"start_lr": 1e-3},
-            "loss": {"type": "ener_lr"},
-            "training": {"training_data": {"systems": ["./data"]}, "numb_steps": 1},
-        }
-        model = normalize(cfg)["model"]
-        assert model["bridging_method"] == "ZBL"
-        assert model["long_range"]["charge_shield"] == [0.5, 0.8]
-
-
 class TestRefusals:
     """What assumes one neighbour shell says so instead of running."""
 
@@ -616,8 +502,12 @@ class TestRefusals:
             require_one_hop(build_dpa4(), "A halo of one cutoff")
 
     def test_compression(self):
+        from deepmd_lr.compress import compress_model
+
         with pytest.raises(NotImplementedError, match="no compressed form"):
             build_dpa4().enable_compression()
+        with pytest.raises(NotImplementedError, match="DescrptDPA4 has no"):
+            compress_model(build_dpa4(), True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the engine runs on GPU")
@@ -862,7 +752,7 @@ class TestEngine:
         model = build_dpa4(n_blocks=n_blocks)
         system = frame(n_mol=40, box=16.0)
         coord, atype, cell = self.host(system)
-        with pytest.raises(NotImplementedError, match="n_blocks = 1 only"):
+        with pytest.raises(NotImplementedError, match="one such block only"):
             DistributedEvaluator(
                 model, atype, cell, devices=[DEVICE] * 2, memory_headroom=None
             )
@@ -870,7 +760,7 @@ class TestEngine:
             {"n_partitions": 2},
             {"partitions": partition_system(coord, cell, RCUT, 2, hops=n_blocks + 1)},
         ):
-            with pytest.raises(NotImplementedError, match="n_blocks = 1 only"):
+            with pytest.raises(NotImplementedError, match="one such block only"):
                 evaluate_partitioned(
                     model, coord, atype, cell, devices=[DEVICE] * 2, **options
                 )
@@ -1005,12 +895,16 @@ class TestSharedBackbone:
 
 
 @pytest.mark.parametrize("moments", [False, True])
-def test_two_theories_on_one_dpa4_train_through_the_cli(tmp_path, moments):
+def test_two_theories_on_one_dpa4_train_through_the_cli(
+    tmp_path, monkeypatch, moments
+):
     """``dp train`` with two theories on one DPA4 and one charge head
     (``shared_dict`` and ``charge_same_as``), with and without a multipole
     head beside it, a restart, and both heads read back with the same
     backbone, the same charges and the same moments."""
     from deepmd_lr.ase import load_model
+
+    monkeypatch.setenv("DP_CUDA_INFER", "0")  # read back on the CPU, as above
 
     data = write_dataset(tmp_path)
     descriptor = {**DESCRIPTOR, "precision": "float32"}

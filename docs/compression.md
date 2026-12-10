@@ -28,15 +28,18 @@ model.enable_compression(table_stride_1=0.01)                      # a loaded mo
   ([below](#building-the-cuda-operators)). On the PyPI wheel `compress=True`
   raises.
 - `DP_CUDA_INFER=1`, set for you if unset. Level 2 is refused for a model
-  with `long_range`; a short-range model may use it, with or without a
-  [`zbl`](zbl.md) block.
-- A `float32` descriptor with no `exclude_types`.
+  with `long_range`; a short-range model may use it, with or without
+  [bridging](short-contacts.md).
+- A `float32` descriptor of one block (`n_blocks: 1`) with no
+  `exclude_types`. DeePMD-kit compresses a deeper DPA4C for its export route
+  only ([LAMMPS](#lammps)); here it is refused.
 
 ## LAMMPS
 
 A short-range model goes through DeePMD-kit's own commands, which write the
-compressed `.pt2` that `pair_style deepmd` runs, Kokkos included. A
-[`zbl`](zbl.md) block stays with it.
+compressed `.pt2` that `pair_style deepmd` runs, Kokkos included.
+[Bridging](short-contacts.md) stays with it, and a DPA4C of several blocks
+goes the same way.
 
 ```bash
 dp --pt-expt freeze -c model.ckpt.pt -o model.pt2
@@ -58,9 +61,9 @@ for your machine. About two minutes on 20 cores.
 ```bash
 conda create --clone dpmd -n dpmd-cuda && conda activate dpmd-cuda
 pip install "scikit-build-core>=1" setuptools_scm dependency_groups packaging ninja hatch-fancy-pypi-readme
-git clone --branch v3.2.0 --depth 1 https://github.com/deepmodeling/deepmd-kit.git && cd deepmd-kit
+git clone --branch v3.2.1 --depth 1 https://github.com/deepmodeling/deepmd-kit.git && cd deepmd-kit
 export DP_VARIANT=cuda CUDAToolkit_ROOT=/usr/local/cuda DP_ENABLE_TENSORFLOW=0 \
-       TORCH_CUDA_ARCH_LIST="12.0" SETUPTOOLS_SCM_PRETEND_VERSION=3.2.0 \
+       TORCH_CUDA_ARCH_LIST="12.0" SETUPTOOLS_SCM_PRETEND_VERSION=3.2.1 \
        SKBUILD_CMAKE_DEFINE="CMAKE_CUDA_ARCHITECTURES=120;DEEPMD_CUDA_PORTABLE_PTX=OFF;CMAKE_DISABLE_FIND_PACKAGE_MPI=ON;CMAKE_CUDA_FLAGS=-gencode arch=compute_120,code=sm_120"
 pip install --no-build-isolation --no-deps -v .
 cd /path/to/deepmd-lr
@@ -75,6 +78,6 @@ without a rebuild.
 Verify from the `deepmd-lr` repository root:
 
 ```bash
-python -c "import deepmd.pt_expt; from deepmd.kernels.cuda.dpa4c.graph_compress import op_available; print(op_available())"   # True
+python -c "import deepmd.pt_expt; from deepmd.pt_expt.kernels.dpa4c.graph_compress import op_available; print(op_available())"   # True
 DEEPMD_LR_REQUIRE_COMPRESS=1 pytest tests/      # fails collection if CUDA or the operator is missing
 ```

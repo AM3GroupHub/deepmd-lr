@@ -40,7 +40,8 @@ Each name is `tests/test_<name>.py`.
 | `born`, `eps_inf` | tensor derivatives, sum rules, field forces, screening |
 | `neutrality_loss`, `born_loss` | the `ener_lr` terms: values, schedules, gradients, `dp train` |
 | `hessian` | Hessians against finite differences, the long-range chain rule, the row loss, `dp train` with a pseudo-head |
-| `zbl`, `zbl_gpu` | windows, pair term and envelope, forces and virial, every evaluation route, `.pt2` exports |
+| `bridging`, `bridging_gpu` | DeePMD-kit's bridging in a `dp_lr` model, the charge shield, forces and Born tensors, every evaluation route, `.pt2` exports |
+| `dpa4c_blocks` | a DPA4C of several blocks: reach, forces, Hessian, partitions, the compression refusal |
 | `multipole_term`, `multipole_model`, `moment_table` | multipole energies against references, covariance, forces, Born tensors, the compressed moments |
 | `dpa4` | the model on DPA4: forces, training, bridging, partitions, Born tensor, refusals |
 | `multi_task`, `same_as`, `charge_same_as` | branch expansion and parameter sharing |
@@ -54,6 +55,7 @@ Each name is `tests/test_<name>.py`.
 | `sync` | host-transfer counts in the warm path |
 | `thermo`, `md`, `optimize` | measurements, integrators and relaxations, conservation, checkpoints, constraints |
 | `compress` | requirements, rollback, agreement with the uncompressed model, the merged backward |
+| `shield_kernel` | the charge shield's fused envelope against the torch route; the routes that must not take it |
 | `one_backward` | one backward against separate ones, in the model and the evaluator |
 | `launch_order` | the order a partitioned step queues its work in; heads on owned atoms |
 | `ase_calculator`, `read_structure` | model agreement, boundaries, export guards, structure reading |
@@ -63,5 +65,6 @@ Each name is `tests/test_<name>.py`.
 | tests | checks |
 |---|---|
 | `ema_default`, `plugin_registration`, `import_order` | training defaults, entry point, schema, import order |
+| `compat` | checkpoints written by DeePMD-kit 3.2.0 |
 | `xyz_to_deepmd`, `graft_short_range`, `calibrate_born` | the scripts |
 | `curriculum` | SR → LR → FT through `dp train` |

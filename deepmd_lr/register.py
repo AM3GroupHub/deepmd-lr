@@ -21,6 +21,7 @@ brings us here.
 from deepmd_lr import (  # schema args; `same_as`, EMA, compression, loss hooks
     argcheck,
     bridging,
+    compat,
     compress,
     ema_default,
     loss,
@@ -54,6 +55,9 @@ bridging.install()
 
 # `ener_lr`: upstream's loss factory is a fixed if/elif over its own types.
 loss.install()
+
+# Checkpoints written by DeePMD-kit 3.2.0 hold tables 3.2.1 no longer stores.
+compat.install()
 
 __all__ = [
     "argcheck",

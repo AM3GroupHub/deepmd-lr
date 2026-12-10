@@ -476,16 +476,19 @@ class TestDPA4C:
             descriptor.degree_channels[1]
         ]
 
-    @pytest.mark.parametrize("envelope", ["zbl", "charge_shield"])
+    @pytest.mark.parametrize("envelope", ["bridging", "charge_shield"])
     def test_moments_with_short_contacts(self, envelope):
         from deepmd_lr.nvalchemi import evaluate_partitioned
 
-        from .test_zbl import BLOCK, contact_frame
+        from .test_bridging import contact_frame
 
-        model = build_dpa4c(2)
-        if envelope == "zbl":
-            model.set_zbl(BLOCK)
+        if envelope == "bridging":
+            cfg = config(2)
+            cfg["descriptor"] = copy.deepcopy(DPA4C_DESCRIPTOR)
+            cfg["bridging_method"] = "zbl"
+            model = roughened(get_model(cfg))
         else:
+            model = build_dpa4c(2)
             model.set_charge_shield([0.68, 0.87])
         coord, atype, cell = contact_frame()
         out = evaluate(model, coord, atype, cell)
@@ -507,20 +510,13 @@ class TestDPA4C:
                 partitioned[key], out[key].reshape(partitioned[key].shape),
                 atol=1e-7, rtol=0,
             )  # fmt: skip
-        if envelope == "zbl":
-            model.compute_born = True
-            with pytest.raises(NotImplementedError, match="zbl"):
-                evaluate(model, coord, atype, cell)
-        else:
-            TestBornTensor.dipole_part(model, coord, atype, cell)
-            born = TestBornTensor.born(model, coord, atype, cell)
-            partitioned = evaluate_partitioned(
-                model, *TestEngine.host((coord, atype, cell)),
-                devices=[DEVICE] * 2, n_partitions=2, compute_born=True,
-            )  # fmt: skip
-            torch.testing.assert_close(
-                partitioned["born_charge"], born, atol=1e-7, rtol=0
-            )
+        TestBornTensor.dipole_part(model, coord, atype, cell)
+        born = TestBornTensor.born(model, coord, atype, cell)
+        partitioned = evaluate_partitioned(
+            model, *TestEngine.host((coord, atype, cell)),
+            devices=[DEVICE] * 2, n_partitions=2, compute_born=True,
+        )  # fmt: skip
+        torch.testing.assert_close(partitioned["born_charge"], born, atol=1e-7, rtol=0)
 
 
 class TestPlumbing:

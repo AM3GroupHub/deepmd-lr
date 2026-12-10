@@ -17,6 +17,7 @@ a compiled artifact, so it is slower than a frozen short-range model -- the
 price of computing physics the exported path cannot express.
 """
 
+import warnings
 from typing import (
     Any,
 )
@@ -28,6 +29,7 @@ from ase.calculators.calculator import (
     all_changes,
 )
 from deepmd.pt_expt.model.get_model import get_model
+from deepmd.pt_expt.utils.contact_clamp import require_checkpoint_contact_records
 from deepmd.pt_expt.utils.env import DEVICE
 
 from deepmd_lr.born import (
@@ -38,6 +40,7 @@ from deepmd_lr.compress import (
     compress_model,
 )
 from deepmd_lr.fitting.charge import check_charge_filter
+from deepmd_lr.model.lr_model import _NO_ZBL, _RETIRED_ZBL_KEY
 
 __all__ = ["LongRangeCalculator", "load_model", "select_neighbor_graph_method"]
 
@@ -69,12 +72,21 @@ def load_model(
     params, prefix = _select_head(
         state["model"]["_extra_state"]["model_params"], head
     )
+    if params.get(_RETIRED_ZBL_KEY) is not None:
+        # A checkpoint from before DeePMD-kit's bridging replaced the block.
+        # The block held no weights, so the model loads without it.
+        warnings.warn(_NO_ZBL, stacklevel=2)
+        params = {k: v for k, v in params.items() if k != _RETIRED_ZBL_KEY}
     model = get_model(params)
     weights = {
         key[len(prefix) :]: value
         for key, value in state["model"].items()
         if key.startswith(prefix)
     }
+    # DeePMD-kit's contact clamp fills in edges it was not given, so a bridged
+    # model without its recorded data edges would load with the covalent ones
+    # it starts from. DeePMD-kit's own trainer refuses that; so does this.
+    require_checkpoint_contact_records(model, weights, "")
     missing, unexpected = model.load_state_dict(weights, strict=False)
     if missing or unexpected:
         hint = ""
