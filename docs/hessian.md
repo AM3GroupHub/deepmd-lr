@@ -19,10 +19,10 @@ Rows are atom-major, `3 i + axis`. `box=None` or an all-zero box is a cluster;
 - **Use an uncompressed model.** The inference kernels (`DP_CUDA_INFER`,
   `DP_TRITON_INFER`, `DP_CUTE_INFER`, `DP_AMP_INFER`) have no second
   derivative and are switched off while a Hessian is computed.
-- **Not DeePMD-kit's `enable_hessian()`.** It misses the long-range and
-  short-contact terms, and is refused on a model with either.
+- **Not DeePMD-kit's `enable_hessian()`.** It misses the long-range term,
+  and is refused on a model with one.
 
-On DPA4C and DPA4, with Ewald, PME and ZBL contacts, the Hessian agrees with
+On DPA4C and DPA4, with Ewald, PME and bridged contacts, the Hessian agrees with
 finite differences of the forces to the differences' own error, 1e-7 to 1e-6
 relative (`tests/test_hessian.py`).
 

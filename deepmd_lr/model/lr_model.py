@@ -31,10 +31,10 @@ short-range force and the charge response, in training and in inference.
 
 import contextlib
 import copy
-import functools
 import json
 import math
 import os
+import warnings
 from collections.abc import (
     Callable,
     Iterator,
@@ -47,12 +47,6 @@ from typing import (
 
 import numpy as np
 import torch
-from ase.data import (
-    covalent_radii,
-)
-from deepmd.dpmodel.model.edge_transform_output import (
-    node_ownership_mask,
-)
 from deepmd.dpmodel.model.model_factory import (
     get_model_components,
 )
@@ -63,20 +57,20 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.utils.neighbor_graph import (
     NeighborGraph,
 )
+from deepmd.dpmodel.utils.neighbor_graph.csr import (
+    build_edge_csr,
+)
 from deepmd.dpmodel.utils.neighbor_graph.derivatives import (
     edge_force_virial,
-)
-from deepmd.pt_expt.kernels.edge_force_virial import (
-    frame_scalar_sum,
-)
-from deepmd.pt_expt.kernels.utils import (
-    cuda_infer_level,
 )
 from deepmd.pt_expt.descriptor import (
     BaseDescriptor,
 )
 from deepmd.pt_expt.fitting import (
     BaseFitting,
+)
+from deepmd.pt_expt.kernels.utils import (
+    cuda_infer_level,
 )
 from deepmd.pt_expt.model.edge_transform_output import (
     fit_output_to_model_output_graph,
@@ -91,6 +85,13 @@ from deepmd.pt_expt.model.model import (
 from deepmd_lr.born import (
     born_charges,
     screening_factor,
+)
+from deepmd_lr.charge_shield import (
+    clamp_windows,
+    uniform_windows,
+)
+from deepmd_lr.charge_shield import (
+    envelope as shield_envelope,
 )
 from deepmd_lr.compress import (
     FOLDED_ATTR,
@@ -131,14 +132,6 @@ from deepmd_lr.lr.term import (
 from deepmd_lr.neighbors import (
     build_neighbor_graph_fast,
 )
-from deepmd_lr.zbl import (
-    ZBL,
-    ZBL_KEY,
-    Contacts,
-    add_envelope_gradient,
-    contact_output,
-    pair_key,
-)
 
 #: The ``model.type`` that selects this class, and the tag written into
 #: checkpoints so a serialized model round-trips back to this class rather
@@ -168,16 +161,32 @@ _LEGACY_RECIPROCAL_KEY = "pme"
 _NO_KERNEL = (
     "compression needs the compiled operator "
     "`torch.ops.deepmd.dpa4c_graph_compress`, which is not loaded. The PyPI "
-    "deepmd-kit wheel does not ship it: build deepmd-kit 3.2.0 from source "
+    "deepmd-kit wheel does not ship it: build deepmd-kit 3.2.1 from source "
     "with DP_VARIANT=cuda and run in that environment. Without the kernel the "
     "tables are built and then silently ignored -- `DescrptDPA4C.call_graph` "
     "falls back to the uncompressed math, so nothing gets faster."
 )
 
-#: The smallest envelope a short-contact window may leave any atom of the
-#: training data with (:meth:`LongRangeEnergyModel.check_zbl_against`). A
-#: contact that only grazes a window's upper edge leaves more than this.
-_ZBL_ON_DATA = 0.99
+#: The model key of this package's own short-contact term, removed with the
+#: move to DeePMD-kit 3.2.1, whose bridging covers DPA4C as well.
+_RETIRED_ZBL_KEY = "zbl"
+
+_NO_ZBL = (
+    "the `zbl` block is gone: DeePMD-kit's own short-contact treatment now "
+    "covers DPA4C, so set `bridging_method` (\"zbl\" or \"nlh\") on the model "
+    "instead and train with it. The charges of an atom in a short contact "
+    "are still switched off (`long_range.charge_shield`). A model trained "
+    "with a `zbl` block is unchanged where it was fitted: remove the block "
+    "to run it without a short-contact term."
+)
+
+#: Raised for a bridged long-range model that has no window for its charges.
+_NO_SHIELD_WINDOW = (
+    "`bridging_clamp: null` leaves the model without data edges, and they "
+    "are where the charges of atoms in a short contact are switched off. "
+    "Keep the clamp, or give the window yourself: "
+    "`long_range.charge_shield: [r_lo, r_hi]` in angstrom."
+)
 
 #: Raised when Hessian rows are asked of a branch that is not a pseudo-head.
 _HESSIAN_ROWS_BRANCH = (
@@ -192,34 +201,11 @@ _HESSIAN_ROWS_BRANCH = (
 #: whichever side comes second.
 _NO_HESSIAN = (
     "DeePMD-kit's Hessian (`enable_hessian`) evaluates the atomic model "
-    "directly, past where the short-contact (`zbl`) and long-range terms are "
-    "added, so it would silently leave them out. Use `model.hessian(...)` for "
+    "directly, past where the long-range term is added, so it would "
+    "silently leave it out. Use `model.hessian(...)` for "
     "the whole model's Hessian, and the `ener_lr` loss with `start_pref_h` "
     "and `hessian_rows` to train on Hessians"
 )
-
-
-def _weighted_ownership(mask: Any, envelope: torch.Tensor) -> torch.Tensor:
-    """DeePMD-kit's per-node ownership mask times the envelope, float64;
-    refused for anything that is not that mask.
-
-    The short-contact envelope reaches the fused operators on the per-node
-    boolean mask DeePMD-kit hands them (``DescrptDPA4C.fused_energy_force_graph``
-    and ``_prepare_graph_nodes``, which this module wraps). Should a later
-    DeePMD-kit pass something else in that place, the envelope would weigh
-    the wrong tensor without an error anywhere.
-    """
-    if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
-        raise RuntimeError(
-            "the short-contact envelope (`zbl`) is handed to DeePMD-kit's "
-            "fused energy/force operators on their per-node ownership mask, "
-            "and this DeePMD-kit passed something else in its place "
-            f"({type(mask).__name__}"
-            + (f", {mask.dtype}" if isinstance(mask, torch.Tensor) else "")
-            + "): the interface has changed. Evaluate at DP_CUDA_INFER=1, "
-            "whose autograd lower does not depend on it."
-        )
-    return mask.to(torch.float64) * envelope
 
 
 @contextlib.contextmanager
@@ -265,7 +251,7 @@ def _learned(atomic_model: Any) -> Any:
 
 def backbone(model: Any) -> Any:
     """The learned atomic model of ``model``: the one with the descriptor,
-    also under DeePMD-kit's ZBL bridging (``bridging_method``)."""
+    also under DeePMD-kit's bridging (``bridging_method``)."""
     return _learned(model.atomic_model)
 
 
@@ -289,29 +275,13 @@ def receptive_hops(model: Any) -> int | None:
     carries (energy, raw charge) depends on its own neighbours only. DPA4
     passes messages: each interaction block reads its neighbours' states, and
     the environment seed has already folded one shell into the state the
-    first block reads. (DeePMD-kit's bridging adds a margin to this, not a
-    shell: :func:`gate_margin`.)
+    first block reads. DeePMD-kit's bridging changes none of this: its
+    contact clamp acts on each pair separately.
     """
     blocks = message_blocks(model)
     if not blocks:  # no message passing (one hop), or unknown
         return 1 if blocks == 0 else None
     return blocks + int(bool(backbone(model).descriptor.use_env_seed))
-
-
-def gate_margin(model: Any) -> float:
-    """How far beyond ``receptive_hops`` cutoffs an atom's output reaches, in
-    angstrom: ``bridging_r_outer`` for a DPA4 with DeePMD-kit's bridging,
-    else 0.
-
-    With bridging a neighbour's message is gated by that neighbour's own
-    short contacts, the pairs closer than ``bridging_r_outer``. The outermost
-    atom an output reads can thus have a contact partner just beyond the last
-    cutoff, and that partner's position matters.
-    """
-    descriptor = backbone(model).descriptor
-    if getattr(descriptor, "bridging_switch", None) is None:
-        return 0.0
-    return float(descriptor.inner_clamp_r_outer)
 
 
 def require_one_hop(model: Any, what: str) -> None:
@@ -347,14 +317,9 @@ MULTIPOLE_KEY = "multipole_net"
 CHARGE_HEAD_ONLY_KEY = "train_charge_head_only"
 
 
-def _bridging_radii(data: dict) -> tuple[float, float] | None:
-    """``(r_inner, r_outer)`` of an active ``bridging_method``, else None."""
-    if str(data.get("bridging_method", "none")).lower() in ("none", ""):
-        return None
-    return (
-        float(data.get("bridging_r_inner", 0.5)),
-        float(data.get("bridging_r_outer", 0.8)),
-    )
+def _bridged(data: dict) -> bool:
+    """Whether the config asks for DeePMD-kit's short-contact bridging."""
+    return str(data.get("bridging_method") or "none").lower() != "none"
 
 
 def _bridged_atomic_model(data: dict) -> Any:
@@ -362,13 +327,14 @@ def _bridged_atomic_model(data: dict) -> Any:
     ``dp_lr`` config with ``bridging_method``, built by DeePMD-kit itself.
 
     Its own expansion and linear-model builder do the work, on the config a
-    ``standard`` model would have: the ZBL pair sum, the inner clamp in the
-    descriptor, the composition's statistics and exclusions are all theirs.
+    ``standard`` model would have: the analytical pair term, the contact
+    clamp in the descriptor, the composition's statistics and exclusions are
+    all theirs.
     """
     from deepmd.pt_expt.model.get_model import get_linear_model
     from deepmd.utils.bridging import expand_bridging_method
 
-    ours = (LONG_RANGE_KEY, ZBL_KEY, "type")
+    ours = (LONG_RANGE_KEY, _RETIRED_ZBL_KEY, "type")
     plain = {key: value for key, value in data.items() if key not in ours}
     return get_linear_model(
         expand_bridging_method({**plain, "type": "standard"})
@@ -445,9 +411,8 @@ class _Charges(NamedTuple):
     local: torch.Tensor
     #: ``(nf,)``, what the projection added to every atom that carries weight.
     shift: torch.Tensor
-    #: The short-contact envelope the projection was weighted with, or None.
-    #: In inference a leaf, a plain factor whose own derivative comes from
-    #: the list of contacts; otherwise a function of the edge vectors.
+    #: The short-contact envelope the projection was weighted with, a
+    #: function of the edge vectors, or None.
     envelope: torch.Tensor | None = None
     #: Atomic dipoles ``(nf, nloc, 3)`` and quadrupoles ``(nf, nloc, 3, 3)``
     #: of a model with a multipole head, already weighted by the mask and the
@@ -594,18 +559,12 @@ class LongRangeEnergyModel(EnergyModel):
         #: is allowed only inside one -- that is where the long-range term
         #: gets added -- and captures nest, so this is a count, not a flag.
         self._capture_depth = 0
-        #: The short-contact term (``zbl`` in the config), or None: ZBL
-        #: repulsion inside a window, and the envelope that switches the
-        #: fitted energy and the raw charge of an atom in contact off there.
-        #: It holds no weights; see :meth:`set_zbl`.
-        self.zbl: ZBL | None = None
-        #: The envelope that switches charges off at a short contact when
-        #: DeePMD-kit's own bridging handles the energy there, or None; see
+        #: The radii ``(r_lo, r_hi)`` in angstrom across which an atom's
+        #: charge is switched off at a short contact, or None: then the
+        #: windows of DeePMD-kit's contact clamp apply where the model has
+        #: one (``bridging_method``), and nothing where it has none. See
         #: :meth:`set_charge_shield`.
-        self.charge_shield: ZBL | None = None
-        #: The contacts of the graph lower now running, for the capture it
-        #: runs inside to take along; None outside one and on the torch path.
-        self._contacts: Contacts | None = None
+        self.charge_shield: tuple[float, float] | None = None
         #: Set while a caller has asked the graph lower to leave the energy's
         #: backward to it (:meth:`_deferring_backward`): the lower then fills
         #: this with what that backward needs. None otherwise.
@@ -793,11 +752,8 @@ class LongRangeEnergyModel(EnergyModel):
         """
         data = copy.deepcopy(model_params)
         data.pop("type", None)
-        if data.get(ZBL_KEY) is not None and data.get("use_srtab") is not None:
-            raise ValueError(
-                "`zbl` and `use_srtab` both put a pair potential under the "
-                "network; choose one"
-            )
+        if data.get(_RETIRED_ZBL_KEY) is not None:
+            raise ValueError(_NO_ZBL)
 
         fitting_type = str((data.get("fitting_net") or {}).get("type", "ener"))
         if fitting_type not in _ENERGY_FITTINGS:
@@ -807,8 +763,7 @@ class LongRangeEnergyModel(EnergyModel):
                 f"got '{fitting_type}'. A long-range electrostatic term is only "
                 "defined as an energy contribution."
             )
-        bridging = _bridging_radii(data)
-        if bridging is None:
+        if not _bridged(data):
             descriptor, fitting, _ = get_model_components(
                 data,
                 descriptor_base=BaseDescriptor,
@@ -823,11 +778,6 @@ class LongRangeEnergyModel(EnergyModel):
                 "pair_exclude_types": data.get("pair_exclude_types", []),
             }
         else:
-            if data.get(ZBL_KEY) is not None:
-                raise ValueError(
-                    "`zbl` and `bridging_method` both handle short contacts; "
-                    "`zbl` is for DPA4C, `bridging_method` for DPA4"
-                )
             base = {"atomic_model_": _bridged_atomic_model(data)}
             descriptor = _learned(base["atomic_model_"]).descriptor
 
@@ -841,77 +791,16 @@ class LongRangeEnergyModel(EnergyModel):
         model.multipole_fitting = cls._build_multipole(data, descriptor)
         block = data.get(LONG_RANGE_KEY) or {}
         if charge_fitting is not None:
-            # The key's own value, or with bridging its radii: a normalized
-            # config writes the key as null.
-            shield = block.get(CHARGE_SHIELD_KEY)
-            model.set_charge_shield(bridging if shield is None else shield)
+            model.set_charge_shield(block.get(CHARGE_SHIELD_KEY))
+            if _bridged(data) and not model.has_charge_envelope:
+                raise ValueError(_NO_SHIELD_WINDOW)
         if block.get(CHARGE_HEAD_ONLY_KEY):
             # Every weight of the short-range model, whatever its descriptor
             # and fitting net make of their own `trainable` key (DeePMD-kit's
             # `dpa4_ener` net trains with it false).
             model.atomic_model.requires_grad_(False)
-        # Before the config is recorded, which already holds the block.
-        model.set_zbl(data.get(ZBL_KEY))
         model.model_def_script = json.dumps(model_params)
         return model
-
-    def set_zbl(self, settings: dict[str, Any] | None) -> None:
-        """Give the model the short-contact term of ``settings``, the
-        config's ``zbl`` block; None removes it.
-
-        ``{}`` is a complete block: every pair of elements then has the
-        default window, placed below a bond by the covalent radii. Inside a
-        window ZBL repulsion comes in and the network goes out: the fitted
-        energy of every atom is multiplied by the envelope, the product over
-        its neighbours of the window's step, and its charge is weighted by it
-        (:mod:`deepmd_lr.zbl`). The term holds no weights and adds no
-        ``state_dict`` entry, so a trained model can be given one: with every
-        window's upper edge at or below the shortest contact of its data,
-        nothing it was fitted to changes. Training checks that against its
-        own data (:meth:`compute_or_load_stat`); for a trained model it is
-        the caller's to check (:meth:`check_zbl_against`). The
-        recorded config follows, so a model saved afterwards describes the
-        term it has.
-        """
-        if settings is None:
-            self.zbl = None
-        else:
-            if getattr(self, "_hessian_enabled", False):
-                raise NotImplementedError(_NO_HESSIAN)
-            descriptor = backbone(self).descriptor
-            if type(descriptor).__name__ != "DescrptDPA4C":
-                raise ValueError("zbl supports the dpa4c descriptor only")
-            if (
-                self.atomic_model.atom_exclude_types
-                or self.atomic_model.pair_exclude_types
-            ):
-                raise ValueError("zbl with atom or pair exclusions is not supported")
-            if self.charge_shield is not None:
-                raise ValueError("a charge shield already weighs the charges")
-            zbl = ZBL(
-                self.get_type_map(), settings, device=next(self.parameters()).device
-            )
-            rcut = float(descriptor.get_rcut())
-            if zbl.max_outer > rcut:
-                raise ValueError(
-                    f"a zbl window ends at {zbl.max_outer:g} A for the largest "
-                    f"pair of this type_map, beyond descriptor.rcut {rcut:g} A: "
-                    "a pair entering the neighbour list would arrive inside "
-                    "the switch. Lower `window`, or set it to null and give "
-                    "`pairs` for the elements in use."
-                )
-            # A module made after `.eval()` would still be in training mode,
-            # where the envelope takes the slower torch arithmetic.
-            self.zbl = zbl.train(self.training)
-        script = getattr(self, "model_def_script", None)
-        if not script:
-            return
-        recorded = json.loads(script)
-        if self.zbl is None:
-            recorded.pop(ZBL_KEY, None)
-        else:
-            recorded[ZBL_KEY] = self.zbl.serialize()
-        self.model_def_script = json.dumps(recorded)
 
     @classmethod
     def _build_long_range(
@@ -1062,9 +951,6 @@ class LongRangeEnergyModel(EnergyModel):
                     edge_index=graph.edge_index,
                     edge_mask=graph.edge_mask,
                     n_node=graph.n_node,
-                    # The short contacts the lower found on this graph, in
-                    # inference: the charges weigh in the same envelope.
-                    contacts=self._contacts,
                 )
                 if self.has_multipoles and "equivariant" not in captured:
                     # The compressed kernel ran: it keeps its moments on the
@@ -1238,133 +1124,6 @@ class LongRangeEnergyModel(EnergyModel):
         self._deferred.update(energy=result["energy_redu"], graph=graph, n_cap=n_cap)
         return result
 
-    @contextlib.contextmanager
-    def _enveloping_energy(
-        self, atype: torch.Tensor, factor: torch.Tensor | None = None
-    ) -> Iterator[dict]:
-        """Weigh the fitted atomic energies by the short-contact envelope for
-        one pass through the graph lower; nothing without a ``zbl`` term.
-
-        The term stays outside the learned model: DeePMD-kit evaluates the
-        network by whichever route it is configured for, and the envelope
-        goes in as a weight per atom at the one place each route has for it.
-
-        * **The autograd lower** (training; inference at ``DP_CUDA_INFER``
-          0 or 1, and at 2 wherever the fused operators do not apply). The
-          fitting net's output is local to ``forward_common_atomic_graph``,
-          between the descriptor and the per-type energy offsets, so the
-          atomic model's ``forward_atomic_graph`` is wrapped and its energy
-          multiplied.
-        * **The fused energy/force operators** (a compressed model at
-          ``DP_CUDA_INFER=2``). They seed their backward with the per-node
-          ownership mask and multiply the atomic energies by it, so the
-          envelope rides in on that mask through the descriptor's
-          ``fused_energy_force_graph``, and the operators return the weighted
-          energies and their forces as values, unchanged themselves.
-
-        Both hooks are set for the pass and removed afterwards, exception or
-        not, as :meth:`_capturing_backbone` wraps the descriptor; DeePMD-kit
-        calls the one its level selects. Either way the per-type offsets stay
-        whole: an atom in contact keeps its offset and loses what the network
-        added.
-
-        ``factor`` is the envelope as a plain value per node (an evaluation:
-        :meth:`ZBL.contacts`). The backward then gives ``w d fitted``, and
-        the yielded dict carries
-        ``enveloped``, the weighted fitted energies ``(N, 1)``, for the
-        caller to add ``fitted d w`` from. Without it (training) the envelope
-        is computed from the graph's own ``edge_vec``, DeePMD-kit's autograd
-        leaf, and the energy backward yields the force and virial of the
-        product.
-
-        ``atype`` is the lower's own, where a padded node still has type -1.
-        """
-        state: dict = {}
-        if self.zbl is None:
-            yield state
-            return
-        zbl = self.zbl
-        atomic_model = self.atomic_model
-        descriptor = atomic_model.descriptor
-        unhooked = atomic_model.forward_atomic_graph
-        unfused = getattr(descriptor, "fused_energy_force_graph", None)
-
-        def enveloped(graph: Any, atype_clamped: Any, *args: Any, **kwargs: Any) -> Any:
-            ret = dict(unhooked(graph, atype_clamped, *args, **kwargs))
-            energy = ret["energy"]
-            weight = factor
-            if weight is None:
-                weight = zbl.envelope(
-                    atype, graph.edge_index, graph.edge_vec, graph.edge_mask
-                )
-            ret["energy"] = energy * weight.to(energy.dtype).reshape(
-                -1, *([1] * (energy.ndim - 1))
-            )
-            if factor is not None:
-                state["enveloped"] = ret["energy"]
-            return ret
-
-        def fused(
-            fitting: Any,
-            graph: Any,
-            atype_clamped: torch.Tensor,
-            ownership: torch.Tensor,
-            atom_bias: torch.Tensor,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            if factor is None:
-                return None  # no plain weight to hand over: the autograd lower
-            out = unfused(
-                fitting,
-                graph,
-                atype_clamped,
-                _weighted_ownership(ownership, factor),
-                atom_bias,
-                *args,
-                **kwargs,
-            )
-            if out is None:
-                return None  # not served: DeePMD-kit takes the autograd lower
-            energy, atom_energy, *rest = out
-            state["enveloped"], kept = self._offsets_kept(
-                atom_energy, atype_clamped, ownership, factor
-            )
-            energy = energy + frame_scalar_sum(kept, graph.n_node).to(energy.dtype)
-            return (energy, atom_energy + kept.to(atom_energy.dtype), *rest)
-
-        with contextlib.ExitStack() as hooks:
-            hooks.enter_context(
-                _hooked(atomic_model, "forward_atomic_graph", enveloped)
-            )
-            if unfused is not None:
-                hooks.enter_context(
-                    _hooked(descriptor, "fused_energy_force_graph", fused)
-                )
-            yield state
-
-    def _offsets_kept(
-        self,
-        atom_energy: torch.Tensor,
-        atype_clamped: torch.Tensor,
-        ownership: torch.Tensor,
-        envelope: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """What a fused operator's atomic energies hold once it was handed
-        the envelope on its ownership mask, ``(N, 1)`` float64 each: the
-        weighted fitted energies ``w f``, and the part of each atom's offset
-        to give back.
-
-        The operators multiply the per-type offsets (DeePMD-kit's output
-        statistics for the energy, added after the fitting net) along with
-        the network; an atom in contact keeps its offset whole.
-        """
-        owned = ownership.to(torch.float64)
-        weight = owned * envelope
-        offset = self.atomic_model.out_bias[0, :, 0].to(torch.float64)[atype_clamped]
-        enveloped = atom_energy - (weight * offset).unsqueeze(-1)
-        return enveloped, ((owned - weight) * offset).unsqueeze(-1)
-
     @staticmethod
     def _usable(captured: dict) -> dict | None:
         """The capture, if it can actually carry the charge response.
@@ -1395,7 +1154,7 @@ class LongRangeEnergyModel(EnergyModel):
         edge_mask: torch.Tensor,
     ) -> torch.Tensor | None:
         """The short-contact envelope of every node, ``(N,)``, on the graph
-        the charges were computed on; None for a model without ``zbl``.
+        the charges were computed on; None for a model without one.
 
         It enters the charges as the projection's weight, ``q_i = w_i (raw_i
         + shift)``: an atom in contact carries no charge at all, whatever
@@ -1403,36 +1162,57 @@ class LongRangeEnergyModel(EnergyModel):
         Being a function of the edges into each node only, it is as local as
         the raw charges, so the charge-response force and the Born tensor
         differentiate it per node and per partition the same way.
+
+        The windows are those of :meth:`charge_windows`.
         """
-        envelope = self.zbl if self.zbl is not None else self.charge_shield
-        if envelope is None:
+        windows = self.charge_windows(edge_vec.device)
+        if windows is None:
             return None
-        return envelope.envelope(atype_flat, edge_index, edge_vec, edge_mask)
+        return shield_envelope(atype_flat, edge_index, edge_vec, edge_mask, *windows)
+
+    def charge_windows(
+        self, device: Any = None
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The window of every pair of types across which a charge is
+        switched off: ``(n_type, n_type)`` tables of its lower and upper end
+        in angstrom, or None for a model without a short-contact envelope.
+
+        ``long_range.charge_shield`` where given, else the windows of
+        DeePMD-kit's contact clamp (:mod:`deepmd_lr.charge_shield`), which
+        follow the data edges a training run records.
+        """
+        if self.charge_shield is not None:
+            return uniform_windows(
+                len(self.get_type_map()), *self.charge_shield, device=device
+            )
+        clamp = getattr(backbone(self).descriptor, "contact_clamp", None)
+        return None if clamp is None else clamp_windows(clamp)
 
     @property
     def has_charge_envelope(self) -> bool:
-        """Whether the charges are weighted by a short-contact envelope: a
-        ``zbl`` block's, or the charge shield's (never both)."""
-        return self.zbl is not None or self.charge_shield is not None
+        """Whether the charges are weighted by a short-contact envelope:
+        ``long_range.charge_shield``, or the contact clamp of a model with
+        DeePMD-kit's bridging."""
+        return (
+            self.charge_shield is not None
+            or getattr(backbone(self).descriptor, "contact_clamp", None) is not None
+        )
 
     def set_charge_shield(self, radii: Any) -> None:
         """Switch an atom's charge off at a short contact, between the radii
-        ``[r_lo, r_hi]`` in angstrom; None removes the shield.
+        ``[r_lo, r_hi]`` in angstrom, the same for every pair; None goes back
+        to the default.
 
-        For a model whose short contacts DeePMD-kit's ZBL bridging handles
-        (DPA4): the energy needs nothing from here, and the charges of two
-        atoms pushed together should not be the network's. The weight is the
-        envelope of :mod:`deepmd_lr.zbl`, the product over an atom's
-        neighbours of a C2 step from 0 at ``r_lo`` to 1 at ``r_hi``, and it
-        enters the total-charge projection as with a ``zbl`` block. By
-        default the radii are the bridging's own; ``long_range.charge_shield``
-        overrides them. No weights, no ``state_dict`` entry.
+        The default follows the energy: a model with DeePMD-kit's bridging
+        (``bridging_method``) shields its charges across each pair's clamp
+        window, where the descriptor reads a frozen separation; a model
+        without it shields nothing. Either way the weight is the envelope of
+        :mod:`deepmd_lr.charge_shield` and enters the total-charge
+        projection. No weights, no ``state_dict`` entry.
         """
         if radii is None:
             self.charge_shield = None
             return
-        if self.zbl is not None:
-            raise ValueError("a `zbl` block already weighs the charges")
         try:
             r_lo, r_hi = (float(r) for r in radii)
         except (TypeError, ValueError):
@@ -1448,10 +1228,7 @@ class LongRangeEnergyModel(EnergyModel):
             raise ValueError(
                 f"charge_shield ends at {r_hi:g} A, beyond the cutoff {rcut:g} A"
             )
-        shield = ZBL.from_radii(
-            self.get_type_map(), r_lo, r_hi, device=next(self.parameters()).device
-        )
-        self.charge_shield = shield.train(self.training)
+        self.charge_shield = (r_lo, r_hi)
 
     def _charges_from_features(
         self,
@@ -1462,7 +1239,6 @@ class LongRangeEnergyModel(EnergyModel):
         mask: torch.Tensor | None,
         edges: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         *,
-        contacts: Contacts | None = None,
         return_raw: bool = False,
         equivariant: torch.Tensor | None = None,
     ) -> "torch.Tensor | _Charges":
@@ -1471,23 +1247,14 @@ class LongRangeEnergyModel(EnergyModel):
         edge_mask)``; with ``return_raw`` a :class:`_Charges` with the raw
         and the local ones too. Without ``charge_spin`` every frame is
         neutral.
-
-        ``contacts`` are the short contacts the graph lower found on this
-        graph in inference: the envelope is then a plain factor, returned as
-        a leaf so the caller can ask for the energy's derivative with respect
-        to it and add its share from the list.
         """
         nf, nloc = atype.shape[0], atype.shape[1]
         atype_flat = atype.reshape(-1)
         raw = self.raw_charges(features, rot_mat, atype_flat).reshape(nf, nloc)
         total = charge_spin[:, 0].to(raw.dtype) if charge_spin is not None else 0.0
-        if contacts is not None:
-            envelope = contacts.envelope.to(raw.dtype).reshape(nf, nloc)
-            envelope = envelope.clone().requires_grad_(True)
-        else:
-            envelope = self.charge_envelope(atype_flat, *edges)
-            if envelope is not None:
-                envelope = envelope.to(raw.dtype).reshape(nf, nloc)
+        envelope = self.charge_envelope(atype_flat, *edges)
+        if envelope is not None:
+            envelope = envelope.to(raw.dtype).reshape(nf, nloc)
         weight = mask
         if envelope is not None:
             weight = envelope if mask is None else envelope * mask.to(raw.dtype)
@@ -1684,7 +1451,6 @@ class LongRangeEnergyModel(EnergyModel):
         """
         nf, nloc = atype.shape[0], atype.shape[1]
         create_graph = self.training
-        contacts = shared.get("contacts")
         charges = self._charges_from_features(
             shared["features"],
             shared["rot_mat"],
@@ -1692,7 +1458,6 @@ class LongRangeEnergyModel(EnergyModel):
             charge_spin,
             mask,
             (shared["edge_index"], shared["edge_vec"], shared["edge_mask"]),
-            contacts=contacts,
             return_raw=True,
             equivariant=shared.get("equivariant"),
         )
@@ -1707,19 +1472,12 @@ class LongRangeEnergyModel(EnergyModel):
             # off nothing else.
             edge_vec = deferred["graph"].edge_vec
             total = total + deferred["energy"].sum()
-        leaves = [geometry.leaf, geometry.eps, edge_vec]
-        if contacts is not None:
-            leaves.append(charges.envelope)
-        grad_coord, grad_eps, g_e, *through_envelope = torch.autograd.grad(
+        grad_coord, grad_eps, g_e = torch.autograd.grad(
             total,
-            leaves,
+            [geometry.leaf, geometry.eps, edge_vec],
             create_graph=create_graph,
             retain_graph=True,
         )
-        if contacts is not None:
-            # The charges took the envelope as a plain factor: its share of
-            # the response comes from the list of contacts.
-            g_e = add_envelope_gradient(g_e, contacts, through_envelope[0])
         if deferred:
             response_force, response_virial = scatter_edge_gradient(
                 g_e, deferred["graph"], deferred["n_cap"], differentiable=create_graph
@@ -1736,17 +1494,6 @@ class LongRangeEnergyModel(EnergyModel):
         if self.compute_born:
             # A second, cheaper VJP over the tape the gradient above left
             # alive; one pass covers every edge (`deepmd_lr.born`).
-            if contacts is not None and self.has_multipoles:
-                raise NotImplementedError(
-                    "Born tensors of atomic dipoles with a `zbl` block in inference"
-                )
-            finish = None
-            if contacts is not None:
-                # d local / d w = raw + shift, per node.
-                through = (charges.raw + charges.shift.detach()[:, None]).detach()
-                finish = functools.partial(
-                    add_envelope_gradient, contacts=contacts, coefficient=through
-                )
             born = born_charges(
                 charge,
                 charges.local.reshape(-1),
@@ -1755,7 +1502,6 @@ class LongRangeEnergyModel(EnergyModel):
                 shared["edge_mask"],
                 create_graph=create_graph,
                 eps_inf=self.eps_inf,
-                finish_gradient=finish,
                 dipole=(
                     None if charges.dipole is None else charges.dipole.reshape(-1, 3)
                 ),
@@ -1956,7 +1702,8 @@ class LongRangeEnergyModel(EnergyModel):
         rows: Any = None,
     ) -> torch.Tensor:
         """The Hessian of the total energy in the positions, in eV/A^2: the
-        short-range model, the short-contact term and the long-range term.
+        short-range model, DeePMD-kit's bridging included, and the long-range
+        term.
 
         ``(nf, 3 nloc, 3 nloc)``, atom-major (``3 i + axis``), or only the
         ``rows`` given, ``(nf, k, 3 nloc)``. Exact: autograd through the
@@ -2043,97 +1790,17 @@ class LongRangeEnergyModel(EnergyModel):
 
     def forward_lower(self, *args: Any, **kwargs: Any) -> Any:
         """Refuse the dense lower path, which also carries no cell."""
-        if self.zbl is not None:
-            raise NotImplementedError(
-                "ZBL is evaluated on the graph lower; the dense "
-                "(neighbour-list) lower would drop it"
-            )
         if self.has_long_range:
             self._refuse_export("The lower (neighbour-list) interface")
         return super().forward_lower(*args, **kwargs)
 
-    def forward_lower_canonical_graph(
-        self,
-        atype: torch.Tensor,
-        n_node: torch.Tensor,
-        n_local: torch.Tensor,
-        source: torch.Tensor,
-        edge_vec: torch.Tensor,
-        destination_row_ptr: torch.Tensor,
-        source_row_ptr: torch.Tensor,
-        source_order: torch.Tensor,
-        *,
-        do_atomic_virial: bool,
-        spin: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor]:
+    def forward_lower_canonical_graph(self, *args: Any, **kwargs: Any) -> Any:
         """The compact canonical lower of a compressed model, which a
         compressed export traces and LAMMPS runs; refused with a long-range
-        term, whose reciprocal part no lower carries.
-
-        A ``zbl`` term goes around DeePMD-kit's operators here as it does on
-        the graph lower. The canonical energy/force operator seeds its
-        backward with the per-node ownership and multiplies the atomic
-        energies by it, so the envelope is handed over on that mask (through
-        the atomic model's ``_prepare_graph_nodes``, wrapped for the call),
-        and the ZBL energy and the envelope's own force and virial are added
-        from the list of contacts found on the same compact edge stream
-        (:meth:`ZBL.canonical_contacts`): torch ops, which a trace records,
-        one comparison per edge and the rest on the few edges that pass it.
-        """
+        term, whose reciprocal part no lower carries."""
         if self.has_long_range:
             self._refuse_export("Canonical graph-lower export (compressed `dp freeze`)")
-        lower = functools.partial(
-            super().forward_lower_canonical_graph,
-            atype,
-            n_node,
-            n_local,
-            source,
-            edge_vec,
-            destination_row_ptr,
-            source_row_ptr,
-            source_order,
-            do_atomic_virial=do_atomic_virial,
-            spin=spin,
-        )
-        if self.zbl is None:
-            return lower()
-        n_cap = atype.shape[0]
-        owned = node_ownership_mask(n_node, n_local, n_cap).to(torch.bool)
-        contacts = self.zbl.canonical_contacts(
-            atype, source, edge_vec, destination_row_ptr, owned
-        )
-        atomic_model = self.atomic_model
-        unhooked = atomic_model._prepare_graph_nodes
-        seen: dict = {}
-
-        def weighted(*args: Any, **kwargs: Any) -> Any:
-            atype_clamped, mask = unhooked(*args, **kwargs)
-            seen.update(atype=atype_clamped, mask=mask)
-            return atype_clamped, _weighted_ownership(mask, contacts.envelope)
-
-        with _hooked(atomic_model, "_prepare_graph_nodes", weighted):
-            result = lower()
-        # As on the graph lower: the operator weighed the offsets with the
-        # network, an atom keeps its own, and the list of contacts adds ZBL
-        # and the envelope's own force and virial.
-        enveloped, kept = self._offsets_kept(
-            result["atom_energy"], seen["atype"], seen["mask"], contacts.envelope
-        )
-        extra = contact_output(contacts, enveloped, n_node, n_local, do_atomic_virial)
-        added = extra["energy"] + kept
-        nf = n_node.shape[0]
-        result["atom_energy"] = result["atom_energy"] + added
-        result["energy"] = result["energy"] + frame_scalar_sum(added, n_node)
-        result["force"] = result["force"] + extra["energy_derv_r"].reshape(n_cap, 3)
-        result["virial"] = result["virial"] + extra["energy_derv_c_redu"].reshape(
-            nf, 3, 3
-        )
-        if do_atomic_virial:
-            result["atom_virial"] = result["atom_virial"] + extra[
-                "energy_derv_c"
-            ].reshape(n_cap, 3, 3)
-        result["mask"] = seen["mask"].to(torch.int32)
-        return result
+        return super().forward_lower_canonical_graph(*args, **kwargs)
 
     def forward_common_lower_graph(
         self,
@@ -2162,36 +1829,34 @@ class LongRangeEnergyModel(EnergyModel):
         Every compressed evaluation, serial or partitioned, passes through
         here, so the compressed kernel's preconditions are checked on every
         step (:meth:`_check_compressed_lower`).
-
-        The short-contact term is added here, around the learned model:
-        every route to an energy on a graph -- ``forward``, the partitioned
-        driver, DeepPot, a graph export of the short-range model -- passes
-        through this lower. The model is evaluated with the envelope as a
-        weight on its atomic energies (:meth:`_enveloping_energy`), by the
-        autograd lower or by DeePMD-kit's fused operators, whichever its
-        ``DP_CUDA_INFER`` level selects, and the ZBL energy and the
-        envelope's own force and virial are added to what it returns.
         """
         if self.has_long_range and self._capture_depth == 0:
             self._refuse_export(
                 "The graph-lower interface (DeepPot, `dp test`, compiled training)"
             )
         if _is_compressed(self):
-            self._check_compressed_lower(destination_order, destination_row_ptr)
-        # An evaluation takes the envelope as a plain weight per atom: one
-        # pass over the edges finds the short contacts (a kernel on a CUDA
-        # device, torch ops in a trace or on a CPU), and all the term adds is
-        # summed from that list. Training differentiates the envelope through
-        # the model's own backward, as torch ops over every edge.
-        zbl = self.zbl
-        contacts = None
-        if zbl is not None and not self.training:
-            owned = None
-            if n_local is not None and n_local is not n_node:
-                owned = node_ownership_mask(n_node, n_local, atype.shape[0])
-            contacts = zbl.contacts(atype, edge_index, edge_vec, edge_mask, owned)
-        self._contacts = contacts
-        factor = None if contacts is None else contacts.envelope
+            self._check_compressed_lower()
+            if destination_order is None or destination_row_ptr is None:
+                # The compressed kernel reads the edges through their CSR
+                # views, and without them the descriptor falls back to the
+                # uncompressed math without saying so. DeePMD-kit's own
+                # forward attaches them for a plain model only: not for a
+                # bridged composition, nor does a hand-built graph have them.
+                (
+                    _,
+                    _,
+                    _,
+                    destination_order,
+                    destination_row_ptr,
+                    source_order,
+                    source_row_ptr,
+                ) = build_edge_csr(
+                    edge_index,
+                    edge_vec,
+                    edge_mask,
+                    int(atype.shape[0]),
+                    destination_sorted=destination_sorted,
+                )
         # A caller that adds its own terms on this graph takes the backward
         # too (`_deferring_backward`); an atomic virial and a spin are what
         # DeePMD-kit's own lower still has to assemble itself.
@@ -2203,64 +1868,30 @@ class LongRangeEnergyModel(EnergyModel):
             and kwargs.get("spin") is None
         ):
             lower, arguments = self._lower_deferred, {}
-        try:
-            with self._enveloping_energy(atype, factor) as state:
-                result = lower(
-                    atype,
-                    n_node,
-                    n_local,
-                    edge_index,
-                    edge_vec,
-                    edge_mask,
-                    destination_order,
-                    destination_row_ptr,
-                    source_order,
-                    source_row_ptr,
-                    destination_sorted=destination_sorted,
-                    **arguments,
-                    **kwargs,
-                )
-        finally:
-            self._contacts = None
-        if contacts is not None:
-            extra = contact_output(
-                contacts, state["enveloped"], n_node, n_local, do_atomic_virial
-            )
-        elif zbl is not None:
-            extra = zbl.graph_output(
-                atype,
-                n_node,
-                n_local,
-                edge_index,
-                edge_vec,
-                edge_mask,
-                destination_order=destination_order,
-                destination_row_ptr=destination_row_ptr,
-                source_order=source_order,
-                source_row_ptr=source_row_ptr,
-                do_atomic_virial=do_atomic_virial,
-            )
-        else:
-            extra = {}
-        for key, value in extra.items():
-            result[key] = result[key] + value
-        return result
+        return lower(
+            atype,
+            n_node,
+            n_local,
+            edge_index,
+            edge_vec,
+            edge_mask,
+            destination_order,
+            destination_row_ptr,
+            source_order,
+            source_row_ptr,
+            destination_sorted=destination_sorted,
+            **arguments,
+            **kwargs,
+        )
 
-    def _check_compressed_lower(
-        self,
-        destination_order: torch.Tensor | None,
-        destination_row_ptr: torch.Tensor | None,
-    ) -> None:
+    def _check_compressed_lower(self) -> None:
         """Refuse a compressed graph-lower call the kernel would not serve.
 
-        Without the operator, the right ``DP_CUDA_INFER`` or the CSR views,
+        Without the operator or the right ``DP_CUDA_INFER``,
         ``DescrptDPA4C.call_graph`` falls back to the uncompressed math
         without saying so. A long-range model needs level 1 (at 2 a fused
         kernel bypasses the backbone the charge head shares); a short-range
-        one may use 2, DeePMD-kit's faster fused energy/force pipeline, with
-        or without a ``zbl`` term. The level is checked before the CSR views:
-        at level 0 upstream builds none, so the missing views are the symptom
-        and the level the cause.
+        one may use 2, DeePMD-kit's faster fused energy/force pipeline.
 
         Training mode is the same fall-through, and is refused here rather
         than at compression: DeePMD-kit's ``dp compress`` compresses the
@@ -2288,15 +1919,6 @@ class LongRangeEnergyModel(EnergyModel):
                     if self.has_long_range
                     else ". Set DP_CUDA_INFER=1 or 2 (2: the fused energy/force path)."
                 )
-            )
-        if destination_order is None or destination_row_ptr is None:
-            raise RuntimeError(
-                "a compressed DPA4C needs the destination CSR views on "
-                "every graph and this one carries none, so the descriptor "
-                "would silently fall back to the uncompressed math. Graphs "
-                "built by DeePMD-kit's own forward get them from "
-                "`get_geo_compress()`; a hand-built graph needs "
-                "`build_neighbor_graph_fast(..., with_csr=True)`."
             )
 
     def enable_compression(
@@ -2410,94 +2032,22 @@ class LongRangeEnergyModel(EnergyModel):
         is never a legitimate cell, so this cannot mask a real problem.
         """
 
-        checked: list = []
-
         def sanitized() -> Any:
             sampled = sampled_func()
             for frame in sampled:
                 box = frame.get("box") if hasattr(frame, "get") else None
                 if box is not None and not np.asarray(box).any():
                     frame["box"] = None
-            if not checked:
-                # Once: upstream may ask for the samples several times.
-                checked.append(True)
-                self.check_zbl_against(sampled)
             return sampled
 
         return super().compute_or_load_stat(sanitized, *args, **kwargs)
 
-    def check_zbl_against(self, sampled: Any) -> None:
-        """Refuse a short-contact window that reaches into ``sampled`` data.
-
-        ``sampled`` is DeePMD-kit's statistics format, a list of systems each
-        with ``coord`` ``(nframes, natoms * 3)``, ``atype`` ``(nframes,
-        natoms)`` and ``box`` ``(nframes, 9)`` or None. Training calls this on
-        its own samples; for a trained model given a term afterwards it is
-        the caller's to run, on the data the model was fitted to
-        (``examples/10-zbl/scan.py --data`` does).
-
-        Inside a window the network is switched off, so a window that covers
-        fitted geometries has the model trained with part of itself turned
-        down on its own data, against several eV of ZBL: a fit that goes
-        wrong without saying why. The default window sits below a bond in
-        units of the covalent radii, and bonds differ (O-H in water stops at
-        0.90 radius sums, Nb-O in a perovskite at 0.75), so the frames
-        sampled for the statistics are checked and the pairs that need a
-        window of their own are named, with one that fits.
-        """
-        if self.zbl is None:
-            return
-        zbl = self.zbl
-        device = next(self.parameters()).device
-        smallest, reached = 1.0, {}
-        for system in sampled:
-            nf = np.asarray(system["coord"]).shape[0]
-            coord = torch.as_tensor(
-                np.asarray(system["coord"]), dtype=torch.float64, device=device
-            ).reshape(nf, -1, 3)
-            atype = torch.as_tensor(
-                np.asarray(system["atype"]), dtype=torch.int64, device=device
-            ).reshape(nf, -1)
-            box = system.get("box")
-            if box is not None:
-                box = torch.as_tensor(
-                    np.asarray(box), dtype=torch.float64, device=device
-                ).reshape(nf, 3, 3)
-            graph = build_neighbor_graph_fast(coord, atype, box, zbl.max_outer)
-            factor, pairs = zbl.inside(
-                atype.reshape(-1), graph.edge_index, graph.edge_vec, graph.edge_mask
-            )
-            smallest = min(smallest, factor)
-            for key, x in pairs.items():
-                reached[key] = min(reached.get(key, 1.0), x)
-        if smallest >= _ZBL_ON_DATA:
-            return
-        type_map = list(self.get_type_map())
-        found, fits = [], {}
-        for (i, j), x in sorted(reached.items(), key=lambda item: item[1]):
-            total = float(covalent_radii[int(zbl.numbers[i])]) + float(
-                covalent_radii[int(zbl.numbers[j])]
-            )
-            x_lo, x_hi = float(zbl.r_lo[i, j]) / total, float(zbl.r_hi[i, j]) / total
-            contact = math.floor(100 * x * x_hi) / 100
-            name = pair_key(type_map[i], type_map[j])
-            found.append(f"{name} {x * x_hi:.2f} (window {x_lo:.2f}-{x_hi:.2f})")
-            fits[name] = [round(max(contact - (x_hi - x_lo), 0.0), 2), contact]
-        raise ValueError(
-            "a zbl window reaches into the training data: the network would be "
-            f"switched down to {smallest:.2f} of its output on a fitted "
-            "geometry. Shortest contacts inside a window, in covalent-radius "
-            f"sums: {', '.join(found)}. Give these pairs a window below their "
-            f'data: "pairs": {json.dumps(fits)}'
-        )
-
     def enable_hessian(self) -> None:
         """Refuse DeePMD-kit's Hessian where it would be incomplete: its
-        wrapper calls the atomic model directly, past the lower where the
-        short-contact term is added and the forward where the long-range one
-        is. :meth:`hessian` and the ``ener_lr`` loss's ``hessian_rows`` give
-        the whole model's."""
-        if self.zbl is not None or self.has_long_range:
+        wrapper calls the atomic model directly, past the forward where the
+        long-range term is added. :meth:`hessian` and the ``ener_lr`` loss's
+        ``hessian_rows`` give the whole model's."""
+        if self.has_long_range:
             raise NotImplementedError(_NO_HESSIAN)
         super().enable_hessian()
 
@@ -2545,9 +2095,7 @@ class LongRangeEnergyModel(EnergyModel):
             if self.trained_charge_filter is not None:
                 data[LONG_RANGE_KEY]["charge_filter"] = list(self.trained_charge_filter)
             if self.charge_shield is not None:
-                data[LONG_RANGE_KEY][CHARGE_SHIELD_KEY] = list(self.charge_shield.radii)
-        if self.zbl is not None:
-            data[ZBL_KEY] = self.zbl.serialize()
+                data[LONG_RANGE_KEY][CHARGE_SHIELD_KEY] = list(self.charge_shield)
         return data
 
     @classmethod
@@ -2556,14 +2104,14 @@ class LongRangeEnergyModel(EnergyModel):
         data = data.copy()
         data["type"] = data.pop(_WRAPPED_TYPE_KEY, _ATOMIC_MODEL_TYPE)
         block = data.pop(LONG_RANGE_KEY, None)
-        zbl = data.pop(ZBL_KEY, None)
+        if data.pop(_RETIRED_ZBL_KEY, None) is not None:
+            warnings.warn(_NO_ZBL, stacklevel=2)
         if data["type"] == _ATOMIC_MODEL_TYPE:
             model = super().deserialize(data)
         else:
             from deepmd.pt_expt.model.dp_linear_model import LinearEnergyModel
 
             model = cls(atomic_model_=LinearEnergyModel.deserialize(data).atomic_model)
-        model.set_zbl(zbl)
         if block is not None:
             model.charge_fitting = BaseFitting.deserialize(block["charge_net"])
             if block.get(MULTIPOLE_KEY) is not None:

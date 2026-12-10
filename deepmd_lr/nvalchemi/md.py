@@ -346,13 +346,22 @@ def _fingerprint(evaluator: Any, masses: np.ndarray, fixed: Any = ()) -> dict:
         fingerprint["fixed_sha1"] = hashlib.sha1(
             np.asarray(fixed, dtype=np.int64).tobytes()
         ).hexdigest()
-    zbl = getattr(evaluator.model, "zbl", None)
-    if zbl is not None:
-        # And only with the term: it changes the energy surface at a contact.
-        fingerprint["zbl"] = zbl.serialize()
-    shield = getattr(evaluator.model, "charge_shield", None)
-    if shield is not None:
-        fingerprint["charge_shield"] = list(shield.radii)
+    model = evaluator.model
+    windows = model.charge_windows() if hasattr(model, "charge_windows") else None
+    if windows is not None and getattr(model, "has_long_range", False):
+        # The windows across which the charges are switched off: the two
+        # radii of `long_range.charge_shield`, or a digest of the tables
+        # DeePMD-kit's contact clamp gives (they move with the data edges).
+        shield = model.charge_shield
+        fingerprint["charge_shield"] = (
+            list(shield)
+            if shield is not None
+            else hashlib.sha1(
+                np.stack([w.detach().cpu().numpy() for w in windows])
+                .round(6)
+                .tobytes()
+            ).hexdigest()
+        )
     return fingerprint
 
 

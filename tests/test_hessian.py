@@ -34,10 +34,10 @@ from deepmd_lr.hessian import (
 from deepmd_lr.loss import LongRangeEnergyLoss
 from deepmd_lr.lr.term import IsolatedLongRangeEnergy, LongRangeEnergy
 
+from .test_bridging import contact_frame
 from .test_dpa4 import DESCRIPTOR as DPA4_DESCRIPTOR
 from .test_dpa4 import roughened
 from .test_joint_model import DESCRIPTOR, DT, FITTING, LONG_RANGE, frame
-from .test_zbl import BLOCK, contact_frame
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the model runs on GPU"
@@ -50,7 +50,7 @@ def config(
     descriptor=None,
     long_range=True,
     reciprocal=EWALD,
-    zbl=False,
+    bridging=False,
     charge_filter=None,
 ):
     cfg = {
@@ -64,8 +64,8 @@ def config(
         cfg["long_range"]["reciprocal"] = copy.deepcopy(reciprocal)
         if charge_filter is not None:
             cfg["long_range"]["charge_filter"] = charge_filter
-    if zbl:
-        cfg["zbl"] = copy.deepcopy(BLOCK)
+    if bridging:
+        cfg["bridging_method"] = "zbl"
     return cfg
 
 
@@ -266,8 +266,9 @@ class TestModel:
 
     @pytest.mark.parametrize("long_range", [False, True])
     def test_the_short_contact_term(self, long_range):
-        """An O-H pair inside its window: a stiff wall, hence the small step."""
-        model = build(long_range=long_range, zbl=True)
+        """An O-H pair inside its window, with DeePMD-kit's bridging and the
+        charge shield: a stiff wall, hence the small step."""
+        model = build(long_range=long_range, bridging=True)
         assert_hessian(model, *contact_frame(), rel=1e-6, h=2e-5)
 
     def test_rows_are_rows_of_the_matrix(self):
@@ -332,8 +333,6 @@ class TestRefusals:
     def test_deepmd_kits_hessian_with_our_terms(self):
         with pytest.raises(NotImplementedError, match="model.hessian"):
             build().enable_hessian()
-        with pytest.raises(NotImplementedError, match="model.hessian"):
-            build(long_range=False, zbl=True).enable_hessian()
 
     def test_inference_kernels_are_switched_off_for_it(self, monkeypatch):
         """A process with the kernels on (one that compressed a model has

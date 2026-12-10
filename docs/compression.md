@@ -28,15 +28,15 @@ model.enable_compression(table_stride_1=0.01)                      # a loaded mo
   ([below](#building-the-cuda-operators)). On the PyPI wheel `compress=True`
   raises.
 - `DP_CUDA_INFER=1`, set for you if unset. Level 2 is refused for a model
-  with `long_range`; a short-range model may use it, with or without a
-  [`zbl`](zbl.md) block.
+  with `long_range`; a short-range model may use it, with or without
+  [bridging](short-contacts.md).
 - A `float32` descriptor with no `exclude_types`.
 
 ## LAMMPS
 
 A short-range model goes through DeePMD-kit's own commands, which write the
-compressed `.pt2` that `pair_style deepmd` runs, Kokkos included. A
-[`zbl`](zbl.md) block stays with it.
+compressed `.pt2` that `pair_style deepmd` runs, Kokkos included.
+[Bridging](short-contacts.md) stays with it.
 
 ```bash
 dp --pt-expt freeze -c model.ckpt.pt -o model.pt2

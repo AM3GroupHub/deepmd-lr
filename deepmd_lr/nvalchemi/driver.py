@@ -65,7 +65,6 @@ from deepmd_lr.model.lr_model import (
     _leading,
     _run_backbone,
     _symmetric_strain,
-    gate_margin,
     message_blocks,
     receptive_hops,
     require_one_hop,
@@ -79,9 +78,6 @@ from deepmd_lr.nvalchemi.nlist import (
 from deepmd_lr.nvalchemi.partition import (
     Partition,
     partition_system,
-)
-from deepmd_lr.zbl import (
-    add_envelope_gradient,
 )
 
 __all__ = [
@@ -103,14 +99,9 @@ class _Launched(NamedTuple):
     eps: torch.Tensor | None
     graph: Any
     cap: torch.Tensor | None
-    #: The owned atoms' short-contact envelope; None for a model without a
-    #: ``zbl`` term.
+    #: The owned atoms' short-contact envelope, attached to the graph like
+    #: ``raw``; None for a model without one.
     envelope: torch.Tensor | None = None
-    #: The short contacts of this partition's graph, when its lower found
-    #: them in one kernel pass: ``envelope`` is then a plain value and its
-    #: derivative comes from this list. None when the envelope is attached
-    #: to the graph like ``raw``.
-    contacts: Any = None
     #: The owned atoms' dipoles ``(n_owned, 3)`` and quadrupoles ``(n_owned,
     #: 3, 3)`` from a multipole head, attached like ``raw`` and zero on
     #: excluded types; the envelope weighs them after the gather.
@@ -148,16 +139,13 @@ class _Run:
     raw_charge: torch.Tensor | None
     virial: torch.Tensor | None
     #: The short-contact envelope of every atom, gathered beside the raw
-    #: charges; None for a model without one (``zbl`` or a charge shield).
+    #: charges; None for a model without one.
     envelope: torch.Tensor | None = None
     #: How many neighbour shells an atom's output reaches (1 for DPA4C).
     hops: int = 1
     #: One backward per partition for the short-range and the charge-response
     #: force together, in long-range inference.
     merged: bool = False
-    #: Whether the graph lower returns a force and a virial of its own even
-    #: when its backward is deferred: the short-contact term's.
-    lower_adds: bool = False
     #: Every atom's dipole ``(N, 3)`` and quadrupole ``(N, 3, 3)``, gathered
     #: beside the raw charges; None without a multipole head.
     dipole: torch.Tensor | None = None
@@ -252,27 +240,20 @@ def _on_nodes(owned_values: torch.Tensor, part: Partition) -> torch.Tensor:
 
 def charges_from_capture(model, captured, node_type, n_owned: int):
     """Raw charges from already-computed descriptor features, and the
-    short-contact envelope on the graph they were computed on (None without
-    a ``zbl`` term): ``(raw, envelope, contacts)`` for the owned atoms.
-
-    When the graph lower found the short contacts itself, the envelope is
-    theirs, a plain value, and ``contacts`` carries its derivative; otherwise
-    it is computed here, attached to the graph, and ``contacts`` is None."""
+    short-contact envelope on the graph they were computed on (None for a
+    model without one): ``(raw, envelope)`` for the owned atoms."""
     raw = _owned_charges(
         model, captured["features"], captured["rot_mat"], node_type, n_owned
     )
-    contacts = captured.get("contacts")
-    if contacts is not None:
-        return raw, contacts.envelope[:n_owned], contacts
     envelope = model.charge_envelope(
         node_type, captured["edge_index"], captured["edge_vec"], captured["edge_mask"]
     )
-    return raw, _leading(envelope, n_owned), None
+    return raw, _leading(envelope, n_owned)
 
 
 def partition_charges(model, graph, node_type, n_owned: int, charge_spin=None):
     """Raw (unprojected) charges for one partition's owned atoms, and their
-    short-contact envelope (None without a ``zbl`` term): ``(raw, envelope)``.
+    short-contact envelope (None for a model without one): ``(raw, envelope)``.
 
     Runs the shared descriptor and the charge head on the subgraph, mirroring
     ``LongRangeEnergyModel._predict_charges``. Only owned entries are kept:
@@ -635,7 +616,6 @@ def _prepared(
             n_partitions,
             pbc,
             hops=_halo_hops(model),
-            margin=gate_margin(model),
         )
     elif any(len(part.ghost) for part in parts):
         _halo_hops(model)
@@ -700,7 +680,6 @@ def _prepared(
         envelope=envelope,
         hops=receptive_hops(model) or 1,
         merged=merge_backward and long_range and not model.training,
-        lower_adds=getattr(model, "zbl", None) is not None,
         dipole=_moment_buffer(model, 1, n_atoms, (3,), dtype, home),
         quadrupole=_moment_buffer(model, 2, n_atoms, (3, 3), dtype, home),
     )
@@ -821,10 +800,10 @@ def _launch_one(run: _Run, part: Partition, device, found, charge_spin) -> _Laun
         # Charges from the same descriptor pass the energy head just ran, kept
         # attached for the charge-response backward; a second pass only when
         # the capture cannot carry the gradient.
-        raw = envelope = contacts = cap_edge_vec = None
+        raw = envelope = cap_edge_vec = None
         if run.long_range:
             if local._usable(captured) is not None:
-                raw, envelope, contacts = charges_from_capture(
+                raw, envelope = charges_from_capture(
                     local, captured, node_type, part.n_owned
                 )
                 cap_edge_vec = captured["edge_vec"]
@@ -846,7 +825,6 @@ def _launch_one(run: _Run, part: Partition, device, found, charge_spin) -> _Laun
             graph,
             cap_edge_vec,
             envelope,
-            contacts,
             dipole,
             quadrupole,
             deferred or None,
@@ -889,10 +867,9 @@ def _gather(run: _Run, launched: list[_Launched]) -> None:
         v = part.views(home, dtype)
         per_atom = out["energy"].reshape(-1).detach().to(home, dtype)
         # With one merged backward the force and virial come later, from
-        # `_charge_response_force`; the lower's own are then zero, unless it
-        # added a short-contact term.
+        # `_charge_response_force`; the lower's own are then zero.
         node_force = None
-        if not run.merged or run.lower_adds:
+        if not run.merged:
             if run.compute_virial:
                 run.virial += (
                     out["energy_derv_c_redu"].reshape(3, 3).detach().to(home, dtype)
@@ -1017,10 +994,9 @@ def _born_charges_partitioned(
     otherwise by the array-API :func:`~deepmd_lr.born.edge_born_response`.
 
     Returns the screened tensor and, per partition, the unweighted cotangent
-    ``d raw / d edge_vec`` -- with a list of contacts ``w_dst d raw``, the
-    envelope a plain factor in it -- which :func:`_charge_response_force`
-    reuses instead of a second backward. ``None`` where no capture was used,
-    and where the envelope is attached to the graph.
+    ``d raw / d edge_vec``, which :func:`_charge_response_force` reuses
+    instead of a second backward. ``None`` where no capture was used, and
+    with a short-contact envelope, whose own derivative is in the cotangent.
     """
     home, dtype = run.home, run.dtype
     born = torch.zeros((run.n_atoms, 3, 3), dtype=dtype, device=home)
@@ -1054,18 +1030,8 @@ def _born_charges_partitioned(
             # `d raw_dst / d edge_vec`, each edge reaching its own
             # destination's charge alone: a one-hop descriptor.
             reusable = None
-            if (
-                cap is not None
-                and run.hops == 1
-                and (item.envelope is None or item.contacts is not None)
-            ):
+            if cap is not None and run.hops == 1 and item.envelope is None:
                 reusable = g
-            if item.contacts is not None:
-                # The envelope was a plain factor: d local / d w = raw + shift.
-                # Out of place, so that `reusable` stays the head's own share.
-                g = add_envelope_gradient(
-                    g.clone(), item.contacts, _on_nodes(shifted, part)
-                )
             vec = graph.edge_vec.detach()
             if (
                 _csr_views(graph)
@@ -1087,10 +1053,6 @@ def _born_charges_partitioned(
                     g, vec, graph.edge_index, graph.edge_mask, part.n_node
                 )
             if item.dipole is not None:
-                if item.contacts is not None:
-                    raise NotImplementedError(
-                        "Born tensors of atomic dipoles with a `zbl` block in inference"
-                    )
                 moment = item.dipole
                 if item.envelope is not None:
                     moment = moment * item.envelope.to(moment.dtype)[:, None]
@@ -1184,9 +1146,7 @@ def _charge_response_force(
     partition's unweighted cotangent ``d raw / d edge_vec``, kept for a
     one-hop descriptor only: there ``d (sum_j w_j raw_j) / d edge_vec_e`` is
     that gradient times ``w_{dst(e)}``, and the backward through the descriptor is not
-    repeated. With a list of contacts the cotangent already holds the
-    envelope, and the weight is divided by it: ``dE/dq_j`` is proportional
-    to the envelope, so the ratio is finite and an atom in contact has none.
+    repeated.
 
     ``dE_dmoments`` are the energy's derivatives with respect to every atom's
     dipole and quadrupole, for a model with a multipole head: the moments
@@ -1209,7 +1169,7 @@ def _charge_response_force(
         eps, graph, cap = item.eps, item.graph, item.cap
         with _current_device(raw.device):
             response = (raw * weights).sum()
-            if item.envelope is not None and item.contacts is None:
+            if item.envelope is not None:
                 response = response + (item.envelope * through).sum()
             for moment, slope in zip(
                 (item.dipole, item.quadrupole), slopes, strict=True
@@ -1226,12 +1186,6 @@ def _charge_response_force(
                 deferred = item.deferred
                 total = deferred["energy"].sum() + response
                 (g_e,) = torch.autograd.grad(total, deferred["graph"].edge_vec)
-                if item.contacts is not None:
-                    # The envelope was a plain factor: its share of the
-                    # response comes from the list of contacts.
-                    g_e = add_envelope_gradient(
-                        g_e, item.contacts, _on_nodes(through, part)
-                    )
                 node_force, node_virial = scatter_edge_gradient(
                     g_e, deferred["graph"], deferred["n_cap"]
                 )
@@ -1256,23 +1210,10 @@ def _charge_response_force(
                 reuse = born_grads is not None and item.dipole is None
                 g1 = born_grads[k] if reuse else None
                 if g1 is not None:
-                    per_node = weights
-                    if item.contacts is not None:
-                        per_node = torch.where(
-                            item.envelope > 0,
-                            weights / item.envelope.to(weights.dtype),
-                            torch.zeros_like(weights),
-                        )
-                    w_node = _on_nodes(per_node.to(g1.dtype), part)
+                    w_node = _on_nodes(weights.to(g1.dtype), part)
                     g_e = g1 * w_node[graph.edge_index[1]][:, None]
                 else:
                     (g_e,) = torch.autograd.grad(response, cap, retain_graph=True)
-                if item.contacts is not None:
-                    # The envelope was a plain factor: its share of the
-                    # response comes from the list of contacts.
-                    g_e = add_envelope_gradient(
-                        g_e, item.contacts, _on_nodes(through, part)
-                    )
                 grads = torch.autograd.grad(
                     (graph.edge_vec * g_e.detach()).sum(), targets
                 )
@@ -1309,8 +1250,8 @@ def _long_range_global(
     """The global half: project the charges, then evaluate the reciprocal sum.
 
     ``term`` is the long-range term to evaluate, by default the model's own.
-    ``envelope`` is every atom's short-contact factor (None without a ``zbl``
-    term): the projection's weight, ``q_i = w_i (raw_i + shift)``.
+    ``envelope`` is every atom's short-contact factor (None for a model
+    without one): the projection's weight, ``q_i = w_i (raw_i + shift)``.
 
     Returns the direct force ``-dE/dr`` at fixed charge, and ``dE/dq`` with
     respect to the raw charges -- with an envelope also ``dE/dw`` -- and the

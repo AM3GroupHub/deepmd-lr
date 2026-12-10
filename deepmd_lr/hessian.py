@@ -362,10 +362,10 @@ def total_energy(
 
     The neighbour graph is rebuilt from ``coord``, as DeePMD-kit's own
     Hessian does, so the edges follow the positions instead of being a
-    detached leaf. On it: the short-range model weighted by the
-    short-contact envelope, the ZBL pair term, both by their torch formulas,
-    and the long-range term on the charges the shared backbone gives, by the
-    chain rule of :func:`long_range_energy`.
+    detached leaf. On it: the short-range model, with DeePMD-kit's
+    bridging where the model has it, and the long-range term on the charges
+    the shared backbone gives, by the chain rule of
+    :func:`long_range_energy`.
     """
     from deepmd.pt_expt.utils.graph_builder import (
         build_neighbor_graph_for_method,
@@ -389,18 +389,15 @@ def total_energy(
     )
     atype_flat = atype.reshape(-1)
     with model._capturing_backbone(atype) as captured:
-        with model._enveloping_energy(atype_flat):
-            ret = atomic.forward_common_atomic_graph(
-                graph,
-                atype_flat,
-                fparam=fparam,
-                aparam=aparam,
-                charge_spin=charge_spin,
-            )
+        ret = atomic.forward_common_atomic_graph(
+            graph,
+            atype_flat,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+        )
     energy = ret["energy"].sum()
     edges = (graph.edge_index, graph.edge_vec, graph.edge_mask)
-    if model.zbl is not None:
-        energy = energy + model.zbl.atomic_energy(atype_flat, *edges).sum()
     if not model.has_long_range:
         return energy
     mask = charge_mask(model, atype)

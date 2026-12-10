@@ -31,39 +31,17 @@ energy head.
 | ASE calculator; MD and relaxation on one GPU | yes |
 | `same_as` links; a shared backbone across heads ([multi-head](multi-head.md)) | yes |
 | Born effective charges, an external field | yes, [in the pair form](#the-born-tensor) |
-| short contacts | `bridging_method` with a charge shield, [below](#short-contacts); the `zbl` block is DPA4C only |
+| short contacts | `bridging_method` with a charge shield ([short contacts](short-contacts.md)); it needs `fitting_net.type: dpa4_ener` |
 | several GPUs | `n_blocks: 1` only ([below](#several-gpus)) |
 | compression | not available in DeePMD-kit |
 | export of a long-range model | refused, as with DPA4C |
-
-## Short contacts
-
-DPA4 uses DeePMD-kit's own short-contact treatment:
-
-```json
-"bridging_method": "ZBL",
-"bridging_r_inner": 0.5,
-"bridging_r_outer": 0.8
-```
-
-- **The energy is DeePMD-kit's**: ZBL over every pair inside the cutoff, with
-  the descriptor's distances frozen below `bridging_r_inner` (Å). It needs
-  `fitting_net.type: dpa4_ener`.
-- **The charges are shielded here.** An atom's charge is weighted by a C² step
-  over its neighbours, 0 at `bridging_r_inner` and 1 at `bridging_r_outer`,
-  inside the total-charge projection.
-- `long_range.charge_shield: [r_lo, r_hi]` sets other radii, and works without
-  `bridging_method` too.
-
-Set `training.training_data.min_pair_dist` to `bridging_r_inner`, as DeePMD-kit
-recommends.
 
 ## How far an atom sees
 
 An atom's energy and charge reach `n_blocks` neighbour shells, and one more
 with `use_env_seed` (the default): 24 Å at three blocks and a 6 Å cutoff.
-`receptive_hops(model)` returns the number of shells. Bridging adds
-`bridging_r_outer` to the reach.
+`receptive_hops(model)` returns the number of shells; bridging adds nothing
+to the reach.
 
 ## Several GPUs
 

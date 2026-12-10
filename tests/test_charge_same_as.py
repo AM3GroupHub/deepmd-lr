@@ -122,9 +122,11 @@ class TestGrouping:
         trained, and with the type map reversed the same oxygen got opposite
         signs under the two theories. Only the built modules can tell."""
         extra = {"descriptor": copy.deepcopy(DESCRIPTOR)}
+        message = "share their descriptor"
         if type_map is not None:
             extra["type_map"] = type_map
-        with pytest.raises(ValueError, match="share their descriptor"):
+            message = "same type_map"  # DeePMD-kit's own check comes first
+        with pytest.raises(ValueError, match=message):
             build(two_theory_config(extra_mace=extra))
 
     def test_a_different_alpha_is_refused(self):

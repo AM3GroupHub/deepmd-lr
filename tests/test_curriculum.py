@@ -56,11 +56,7 @@ DPA4 = {
     # its `trainable` key is false.
     "fitting_net": {"type": "dpa4_ener", "neuron": [0], "seed": 1},
 }
-BRIDGING = {
-    "bridging_method": "ZBL",
-    "bridging_r_inner": 0.5,
-    "bridging_r_outer": 0.8,
-}
+BRIDGING = {"bridging_method": "ZBL"}
 SHORT_RANGE = {
     "dpa4c": DPA4C,
     "dpa4": DPA4,

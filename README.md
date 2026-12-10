@@ -66,7 +66,7 @@ dp --pt-expt train input.json
 | [07](examples/07-ase-calculator) | the ASE calculator | single points, charges, Born tensors, ASE's optimizers and MD |
 | [08](examples/08-nemd) | thermal conductance by NEMD | a region thermostat, fixed layers, a slab on the GPU path |
 | [09](examples/09-fire-swap) | B-site order in PMN by FIRE-Swap | relaxed-swap Metropolis on one evaluator |
-| [10](examples/10-zbl) | short contacts | `zbl`: choosing the windows with a scan |
+| [10](examples/10-short-contacts) | short contacts | `bridging_method`, the charge shield, a scan of every pair |
 | [11](examples/11-sr-lr-ft) | staged training | SR → LR → FT with `train_charge_head_only` |
 | [12](examples/12-hessian) | distilling a teacher's Hessians | a `same_as` branch with `hessian_rows` |
 
@@ -129,7 +129,7 @@ inference. `LongRangeCalculator` accepts `compress=True` too. See the
 | [same-as](docs/same-as.md) | one theory, bulk and slab; the long-range type at load |
 | [non-periodic](docs/non-periodic.md) | molecules and clusters |
 | [multipoles](docs/multipoles.md) | atomic dipoles and quadrupoles |
-| [zbl](docs/zbl.md) | short contacts |
+| [short-contacts](docs/short-contacts.md) | short contacts: `bridging_method` and the charge shield |
 | [hessian](docs/hessian.md) | Hessians, and training on a teacher's |
 | [md](docs/md.md) | the ASE workflow, energy conservation, the charge filter |
 | [partitioned-md](docs/partitioned-md.md) | GPU MD: the classes, cell relaxation, several GPUs |

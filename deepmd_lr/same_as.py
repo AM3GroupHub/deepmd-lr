@@ -222,22 +222,41 @@ def _validated_charge_owner(
             f"branch {key!r}: alpha differs from {owner!r}. One charge head "
             "serves one Coulomb split."
         )
-    if _zbl_window(base) != _zbl_window(branch):
+    if _short_contacts(base) != _short_contacts(branch):
         raise ValueError(
-            f"branch {key!r}: its `zbl` block differs from {owner!r}'s. The "
-            "short-contact envelope multiplies the shared charge head's "
-            "output, and one head has one envelope; write the same `zbl` "
-            "block on both branches, or on neither."
+            f"branch {key!r}: the windows across which its charges are "
+            "switched off (`long_range.charge_shield`, or the contact clamp "
+            f"of `bridging_method`) are set otherwise than {owner!r}'s. One "
+            "charge head has one rule for them; write the same on both "
+            "branches."
         )
 
 
-def _zbl_window(branch: dict[str, Any]) -> dict | None:
-    """The branch's ``zbl`` block as the model reads it (the default window
-    written out, each pair under one name), or None without the block."""
-    from deepmd_lr.zbl import normalized_settings
+def _short_contacts(branch: dict[str, Any]) -> tuple | None:
+    """What sets a branch's charge windows: ``long_range.charge_shield``,
+    else the contact clamp of a ``bridging_method`` (its fraction and
+    support); None for neither. The potential and its truncation set the
+    energy only.
 
-    block = branch.get("zbl")
-    return None if block is None else normalized_settings(block)
+    Each branch records its own data edges (DeePMD-kit keeps the contact
+    clamp branch-local), so the same rule gives each branch the windows of
+    its own data, as its descriptor reads them.
+    """
+    from deepmd.utils.bridging import (
+        DEFAULT_CLAMP,
+        DEFAULT_SUPPORT,
+    )
+
+    shield = (branch.get("long_range") or {}).get("charge_shield")
+    if shield is not None:
+        return ("charge_shield", tuple(float(r) for r in shield))
+    if str(branch.get("bridging_method") or "none").lower() == "none":
+        return None
+    clamp = branch.get("bridging_clamp", DEFAULT_CLAMP)
+    if clamp is None:
+        return None
+    support = int(branch.get("bridging_support", DEFAULT_SUPPORT))
+    return ("contact_clamp", float(clamp), support)
 
 
 def groups(model_dict: dict[str, Any]) -> dict[str, list[str]]:
