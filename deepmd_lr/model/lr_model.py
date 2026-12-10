@@ -167,6 +167,15 @@ _NO_KERNEL = (
     "falls back to the uncompressed math, so nothing gets faster."
 )
 
+#: Raised where a compressed descriptor of several blocks would be evaluated
+#: on a neighbour graph: DeePMD-kit's operator there compiles one block.
+_NO_GRAPH_KERNEL = (
+    "DeePMD-kit's compressed kernel serves a DPA4C of several blocks on its "
+    "export route only (`dp compress`, LAMMPS). In this engine the tables "
+    "would be built and the uncompressed equations run, so nothing gets "
+    "faster. Run this model uncompressed here."
+)
+
 #: The model key of this package's own short-contact term, removed with the
 #: move to DeePMD-kit 3.2.1, whose bridging covers DPA4C as well.
 _RETIRED_ZBL_KEY = "zbl"
@@ -256,14 +265,18 @@ def backbone(model: Any) -> Any:
 
 
 def message_blocks(model: Any) -> int | None:
-    """The number of message-passing blocks of a DPA4 descriptor; 0 for a
-    descriptor without message passing, None for one this module cannot
-    tell."""
+    """The number of blocks of the descriptor that read their neighbours'
+    states: every interaction block of a DPA4, every block after the first
+    of a DPA4C. 0 for a descriptor without message passing, None for one
+    this module cannot tell."""
     descriptor = backbone(model).descriptor
     if not descriptor.has_message_passing():
         return 0
-    if type(descriptor).__name__ == "DescrptDPA4":
+    name = type(descriptor).__name__
+    if name == "DescrptDPA4":
         return len(descriptor.l_schedule)
+    if name == "DescrptDPA4C":
+        return int(descriptor.n_blocks) - 1
     return None
 
 
@@ -271,17 +284,21 @@ def receptive_hops(model: Any) -> int | None:
     """How many neighbour shells an atom's descriptor output reaches, in
     units of the cutoff; None for a descriptor this module cannot tell.
 
-    DPA4C scans the edges into an atom once: one hop, and everything an atom
-    carries (energy, raw charge) depends on its own neighbours only. DPA4
-    passes messages: each interaction block reads its neighbours' states, and
-    the environment seed has already folded one shell into the state the
-    first block reads. DeePMD-kit's bridging changes none of this: its
-    contact clamp acts on each pair separately.
+    A DPA4C of one block scans the edges into an atom once: one hop, and
+    everything an atom carries (energy, raw charge) depends on its own
+    neighbours only; each further block reads the neighbours' states, one
+    more shell. DPA4 passes messages in every interaction block, and its
+    environment seed has already folded one shell into the state the first
+    block reads. DeePMD-kit's bridging changes none of this: its contact
+    clamp acts on each pair separately.
     """
     blocks = message_blocks(model)
     if not blocks:  # no message passing (one hop), or unknown
         return 1 if blocks == 0 else None
-    return blocks + int(bool(backbone(model).descriptor.use_env_seed))
+    descriptor = backbone(model).descriptor
+    if type(descriptor).__name__ == "DescrptDPA4C":
+        return blocks + 1
+    return blocks + int(bool(descriptor.use_env_seed))
 
 
 def require_one_hop(model: Any, what: str) -> None:
@@ -348,6 +365,23 @@ def _kernel_available() -> bool:
     )
 
     return bool(op_available())
+
+
+def require_graph_kernel(model: Any) -> None:
+    """Refuse a model whose compressed descriptor DeePMD-kit's neighbour-graph
+    operator would not evaluate: a DPA4C of several blocks, which then runs
+    its uncompressed equations without saying so."""
+    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+        graph_operator_eligible,
+    )
+
+    descriptor = backbone(model).descriptor
+    if (
+        hasattr(descriptor, "compress")  # DPA4C; DPA4 has no compressed form
+        and int(getattr(descriptor, "n_blocks", 1)) > 1
+        and not graph_operator_eligible(descriptor)
+    ):
+        raise NotImplementedError(_NO_GRAPH_KERNEL)
 
 
 def _strip_comments(block: dict) -> dict:
@@ -1915,6 +1949,7 @@ class LongRangeEnergyModel(EnergyModel):
                 "uncompressed math without saying so. Call `.eval()` first: "
                 "a compressed DPA4C is an inference snapshot."
             )
+        require_graph_kernel(self)
         if not _kernel_available():
             raise RuntimeError(_NO_KERNEL)
         level = cuda_infer_level()

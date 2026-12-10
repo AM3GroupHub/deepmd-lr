@@ -30,13 +30,16 @@ model.enable_compression(table_stride_1=0.01)                      # a loaded mo
 - `DP_CUDA_INFER=1`, set for you if unset. Level 2 is refused for a model
   with `long_range`; a short-range model may use it, with or without
   [bridging](short-contacts.md).
-- A `float32` descriptor with no `exclude_types`.
+- A `float32` descriptor of one block (`n_blocks: 1`) with no
+  `exclude_types`. DeePMD-kit compresses a deeper DPA4C for its export route
+  only ([LAMMPS](#lammps)); here it is refused.
 
 ## LAMMPS
 
 A short-range model goes through DeePMD-kit's own commands, which write the
 compressed `.pt2` that `pair_style deepmd` runs, Kokkos included.
-[Bridging](short-contacts.md) stays with it.
+[Bridging](short-contacts.md) stays with it, and a DPA4C of several blocks
+goes the same way.
 
 ```bash
 dp --pt-expt freeze -c model.ckpt.pt -o model.pt2

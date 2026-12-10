@@ -752,7 +752,7 @@ class TestEngine:
         model = build_dpa4(n_blocks=n_blocks)
         system = frame(n_mol=40, box=16.0)
         coord, atype, cell = self.host(system)
-        with pytest.raises(NotImplementedError, match="n_blocks = 1 only"):
+        with pytest.raises(NotImplementedError, match="one such block only"):
             DistributedEvaluator(
                 model, atype, cell, devices=[DEVICE] * 2, memory_headroom=None
             )
@@ -760,7 +760,7 @@ class TestEngine:
             {"n_partitions": 2},
             {"partitions": partition_system(coord, cell, RCUT, 2, hops=n_blocks + 1)},
         ):
-            with pytest.raises(NotImplementedError, match="n_blocks = 1 only"):
+            with pytest.raises(NotImplementedError, match="one such block only"):
                 evaluate_partitioned(
                     model, coord, atype, cell, devices=[DEVICE] * 2, **options
                 )

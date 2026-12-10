@@ -41,6 +41,7 @@ Each name is `tests/test_<name>.py`.
 | `neutrality_loss`, `born_loss` | the `ener_lr` terms: values, schedules, gradients, `dp train` |
 | `hessian` | Hessians against finite differences, the long-range chain rule, the row loss, `dp train` with a pseudo-head |
 | `bridging`, `bridging_gpu` | DeePMD-kit's bridging in a `dp_lr` model, the charge shield, forces and Born tensors, every evaluation route, `.pt2` exports |
+| `dpa4c_blocks` | a DPA4C of several blocks: reach, forces, Hessian, partitions, the compression refusal |
 | `multipole_term`, `multipole_model`, `moment_table` | multipole energies against references, covariance, forces, Born tensors, the compressed moments |
 | `dpa4` | the model on DPA4: forces, training, bridging, partitions, Born tensor, refusals |
 | `multi_task`, `same_as`, `charge_same_as` | branch expansion and parameter sharing |

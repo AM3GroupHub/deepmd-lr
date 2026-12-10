@@ -65,6 +65,7 @@ from deepmd_lr.model.lr_model import (
     _leading,
     _run_backbone,
     _symmetric_strain,
+    backbone,
     message_blocks,
     receptive_hops,
     require_one_hop,
@@ -577,11 +578,12 @@ def _halo_hops(model) -> int:
         require_one_hop(model, "A partition with a halo of ghost atoms")
     blocks = message_blocks(model)
     if blocks > 1:
+        name = type(backbone(model).descriptor).__name__
         raise NotImplementedError(
-            f"this DPA4 has n_blocks = {blocks}: several devices (partitions "
-            "with a halo) are supported for n_blocks = 1 only, since the halo "
-            f"would be {hops} cutoffs deep on every face. Run it on one "
-            "device, which needs no halo."
+            f"this {name} passes messages in {blocks} blocks: several devices "
+            "(partitions with a halo) are supported for one such block only, "
+            f"since the halo would be {hops} cutoffs deep on every face. Run "
+            "it on one device, which needs no halo."
         )
     return hops
 
@@ -678,7 +680,8 @@ def _prepared(
         raw_charge=raw_charge,
         virial=virial,
         envelope=envelope,
-        hops=receptive_hops(model) or 1,
+        # 0 for a reach this module cannot tell: never taken for one hop.
+        hops=receptive_hops(model) or 0,
         merged=merge_backward and long_range and not model.training,
         dipole=_moment_buffer(model, 1, n_atoms, (3,), dtype, home),
         quadrupole=_moment_buffer(model, 2, n_atoms, (3, 3), dtype, home),

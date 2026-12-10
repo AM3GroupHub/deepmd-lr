@@ -229,6 +229,7 @@ an uncompressed model's edge counts come on top
 - **Several GPUs pay where the devices are the bottleneck.** Results are the
   same at any partition count. Small compressed systems are bound by the host
   and one GPU is as fast; measure the intended system first.
-- **A DPA4 model runs on several devices with `n_blocks: 1` only**
-  ([DPA4](dpa4.md)).
+- **A model that passes messages runs on several devices with one such
+  block only**: a DPA4 with `n_blocks: 1` ([DPA4](dpa4.md)), a DPA4C with
+  `n_blocks` 1 or 2. Deeper models run on one device.
 - **Neighbour lists:** [which builder runs](neighbour-lists.md).

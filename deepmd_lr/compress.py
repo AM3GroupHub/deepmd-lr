@@ -161,6 +161,7 @@ def compress_model(model: Any, compress: bool | float, charge_spin: Any = None) 
     """
     from deepmd_lr.model.lr_model import (
         LongRangeEnergyModel,
+        require_graph_kernel,
     )
 
     if compress is False:
@@ -180,6 +181,8 @@ def compress_model(model: Any, compress: bool | float, charge_spin: Any = None) 
             "compressed kernel is actually reached; this package only vouches "
             "for models it can guard."
         )
+    # Compressed for this engine, which evaluates on neighbour graphs.
+    require_graph_kernel(model)
     stride = {} if compress is True else {"table_stride_1": float(compress)}
     model.enable_compression(**stride, charge_spin=charge_spin)
     return model
