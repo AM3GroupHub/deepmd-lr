@@ -305,8 +305,16 @@ class _Third(torch.autograd.Function):
 
 #: Inference switches whose kernels have no second derivative: DeePMD-kit's
 #: fused fitting and compressed DPA4C (``DP_CUDA_INFER``), DPA4's Triton and
-#: CuTe kernels, and bf16 autocast. DeePMD-kit reads them at every call.
-KERNEL_SWITCHES = ("DP_CUDA_INFER", "DP_TRITON_INFER", "DP_CUTE_INFER", "DP_AMP_INFER")
+#: CuTe kernels, bf16 autocast, and this package's Triton kernels (the
+#: charge shield's envelope, the compressed moments). All are read at every
+#: call.
+KERNEL_SWITCHES = (
+    "DP_CUDA_INFER",
+    "DP_TRITON_INFER",
+    "DP_CUTE_INFER",
+    "DP_AMP_INFER",
+    "DP_LR_TRITON",
+)
 
 
 @contextlib.contextmanager

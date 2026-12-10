@@ -54,6 +54,7 @@ Each name is `tests/test_<name>.py`.
 | `sync` | host-transfer counts in the warm path |
 | `thermo`, `md`, `optimize` | measurements, integrators and relaxations, conservation, checkpoints, constraints |
 | `compress` | requirements, rollback, agreement with the uncompressed model, the merged backward |
+| `shield_kernel` | the charge shield's fused envelope against the torch route; the routes that must not take it |
 | `one_backward` | one backward against separate ones, in the model and the evaluator |
 | `launch_order` | the order a partitioned step queues its work in; heads on owned atoms |
 | `ase_calculator`, `read_structure` | model agreement, boundaries, export guards, structure reading |

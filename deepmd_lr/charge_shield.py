@@ -28,12 +28,19 @@ Two sources of windows:
 
 The envelope is a differentiable function of the edge vectors, to any order:
 whatever is differentiated through the charges (forces, virials, Born
-tensors, Hessian rows) picks its derivative up on the way.
+tensors, Hessian rows) picks its derivative up on the way. An evaluation,
+which needs the first derivative only, can take one Triton kernel each way
+instead (``fused``, :mod:`deepmd_lr.kernels.shield`).
 """
 
 from typing import Any
 
 import torch
+
+from deepmd_lr.kernels.shield import (
+    available,
+    fused_envelope,
+)
 
 __all__ = ["clamp_windows", "envelope", "uniform_windows"]
 
@@ -71,6 +78,8 @@ def envelope(
     edge_mask: torch.Tensor,
     r_lo: torch.Tensor,
     r_hi: torch.Tensor,
+    *,
+    fused: bool = False,
 ) -> torch.Tensor:
     """Per-node factor in [0, 1], ``(N,)`` in ``edge_vec``'s dtype.
 
@@ -82,7 +91,13 @@ def envelope(
 
     ``r_lo`` and ``r_hi`` are ``(n_type, n_type)`` tables in angstrom; a pair
     whose window is empty (``r_hi <= r_lo``) is never inside it.
+
+    ``fused`` takes the Triton kernel where it can run (float32 on CUDA,
+    Triton installed, ``DP_LR_TRITON`` not 0): the same numbers, but
+    differentiable once only, so for an evaluation and not for training.
     """
+    if fused and edge_vec.is_cuda and edge_vec.dtype == torch.float32 and available():
+        return fused_envelope(atype, edge_index, edge_vec, edge_mask, r_lo, r_hi)
     n_type = r_lo.shape[0]
     src, dst = edge_index[0].long(), edge_index[1].long()
     real = (atype >= 0) & (atype < n_type)

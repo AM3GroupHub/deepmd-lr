@@ -1168,7 +1168,17 @@ class LongRangeEnergyModel(EnergyModel):
         windows = self.charge_windows(edge_vec.device)
         if windows is None:
             return None
-        return shield_envelope(atype_flat, edge_index, edge_vec, edge_mask, *windows)
+        # Outside training one kernel each way: forces, virials and Born
+        # tensors need the first derivative only (a Hessian switches the
+        # kernel off, see `deepmd_lr.hessian.kernels_off`).
+        return shield_envelope(
+            atype_flat,
+            edge_index,
+            edge_vec,
+            edge_mask,
+            *windows,
+            fused=not self.training,
+        )
 
     def charge_windows(
         self, device: Any = None

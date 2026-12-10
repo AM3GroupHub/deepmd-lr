@@ -34,7 +34,8 @@ on DPA4C and DPA4, and switches an atom's charge off across the same window:
 With every neighbour beyond its window the shield is exactly 1. A bridged
 model runs wherever a plain one does: the engine on one GPU or several, the
 compressed kernel, Born tensors and Hessians, and for a short-range model
-`dp freeze` and `dp compress`.
+`dp freeze` and `dp compress`. In MD the shield is one kernel each way: 4 % of
+a step at 12,288 water atoms and 9 % at 98,304 (compressed, GB10).
 
 ## It is part of training
 
