@@ -19,6 +19,9 @@ pip install -e . --no-deps                                        # from the rep
 - **The wheel's DeePMD operators are CPU-only**, which suffices for the
   uncompressed path. The compressed backbone needs a
   [source build](compression.md#building-the-cuda-operators).
+- **Checkpoints written under deepmd-kit 3.2.0 load, restart and fine-tune.**
+  DeePMD-kit 3.2.1 alone refuses them; the plugin drops the tables it no
+  longer stores.
 
 ## Smoke test
 

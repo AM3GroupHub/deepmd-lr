@@ -65,5 +65,6 @@ Each name is `tests/test_<name>.py`.
 | tests | checks |
 |---|---|
 | `ema_default`, `plugin_registration`, `import_order` | training defaults, entry point, schema, import order |
+| `compat` | checkpoints written by DeePMD-kit 3.2.0 |
 | `xyz_to_deepmd`, `graft_short_range`, `calibrate_born` | the scripts |
 | `curriculum` | SR → LR → FT through `dp train` |
