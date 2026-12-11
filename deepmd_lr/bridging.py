@@ -8,7 +8,7 @@ composition itself (:meth:`LongRangeEnergyModel.get_model`), so its config
 has to reach it unexpanded.
 
 Its bridging also looks every type of the ``type_map`` up as an element. The
-type maps ``scripts/xyz_to_deepmd.py`` writes list the periodic table behind
+type maps ``deepmd-lr xyz-to-deepmd`` writes list the periodic table behind
 ASE's placeholder ``"X"``, so that a type index is the atomic number; no atom
 has that type, and it is entered in DeePMD-kit's two tables as what it is, a
 type with no nucleus and no radius.

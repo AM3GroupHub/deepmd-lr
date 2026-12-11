@@ -1,19 +1,45 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "deepmd-lr"
-version = "0.1.0"
-description = "Long-range electrostatics for DPA4C via nvalchemiops PME, as a DeePMD-kit plugin"
+dynamic = ["version"]
+description = "Long-range electrostatics for DeePMD-kit's DPA4C and DPA4 models: a learned charge head and a PME/Ewald term, as a plugin"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "The AM3 group, National University of Singapore" }]
+keywords = [
+    "deepmd-kit",
+    "machine learning potential",
+    "long-range electrostatics",
+    "Ewald",
+    "particle mesh Ewald",
+    "Born effective charges",
+    "molecular dynamics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 dependencies = [
-    "deepmd-kit==3.2.1",
+    # DeePMD-kit with its torch stack (torch 2.11, e3nn, vesin, warp). The
+    # plugin hooks into its internals, so the version is exact.
+    "deepmd-kit[torch]==3.2.1",
+    # DeePMD-kit's PyPI wheel loads libmpi from this package when its
+    # operators load (deepmd/pt/cxx_op.py), without declaring it.
+    "mpich; platform_system == 'Linux'",
     "nvalchemi-toolkit-ops>=0.6.0",
-    "torch>=2.11.0",
     # `deepmd_lr.ase` is built on ASE's Calculator, and the partitioned
     # evaluator reads its mass table. Undeclared until a fresh HOPPER env
     # imported cleanly right up to the point of using either. 3.29 for
@@ -24,11 +50,26 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest", "pytest-cov"]
 
+# `deepmd-lr xyz-to-deepmd`, `graft-short-range`, `calibrate-born`.
+[project.scripts]
+deepmd-lr = "deepmd_lr.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/AM3GroupHub/deepmd-lr"
+Documentation = "https://github.com/AM3GroupHub/deepmd-lr/tree/main/docs"
+Repository = "https://github.com/AM3GroupHub/deepmd-lr"
+Issues = "https://github.com/AM3GroupHub/deepmd-lr/issues"
+
 # The hook that makes a fork unnecessary: deepmd/pt_expt/__init__.py calls
 # load_entry_point("deepmd.pt_expt"), so this runs at backend import and our
 # model type lands in the same registry the built-in ones use.
 [project.entry-points."deepmd.pt_expt"]
 deepmd_lr = "deepmd_lr.register"
+
+# `deepmd_lr.__version__` is the one place the version is written; setuptools
+# reads it without importing the package.
+[tool.setuptools.dynamic]
+version = { attr = "deepmd_lr.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["deepmd_lr*"]

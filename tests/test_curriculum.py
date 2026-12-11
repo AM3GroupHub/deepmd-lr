@@ -184,7 +184,9 @@ def test_three_stages_through_the_cli(tmp_path, kind):
             dp_train("input.json", *flags, cwd=folder)
             return weights(folder / "model.ckpt.pt")
         run_python(
-            str(REPO / "scripts" / "graft_short_range.py"),
+            "-m",
+            "deepmd_lr.cli",
+            "graft-short-range",
             "--short-range",
             str(tmp_path / "sr" / "model.ckpt.pt"),
             "--input",

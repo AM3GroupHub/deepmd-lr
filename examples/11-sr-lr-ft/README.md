@@ -18,7 +18,7 @@ the `long_range` block (absent in SR, with the freeze key in LR), the learning
 rate and the step count. The data paths are written relative to the stage
 folders.
 
-Between SR and LR, `scripts/graft_short_range.py` writes the checkpoint the LR
+Between SR and LR, `deepmd-lr graft-short-range` writes the checkpoint the LR
 stage starts from: the SR weights plus a charge head whose output is scaled to
 0.01, small so the first step is not thrown off and nonzero so the head has a
 gradient. From LR to FT `--init-model` takes the live checkpoint as it is.

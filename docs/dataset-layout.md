@@ -1,6 +1,6 @@
 # Dataset layout
 
-`scripts/xyz_to_deepmd.py` writes this layout for the common cases.
+`deepmd-lr xyz-to-deepmd` writes this layout for the common cases.
 
 One system is one composition in one fixed atom order. `type.raw` and
 `type_map.raw` sit at the system root; each `set.*` is a batch of frames:

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from scripts.graft_short_range import (
+from deepmd_lr.cli.graft_short_range import (
     DEFAULT_CHARGE_SCALE,
     _scale_charge_head_output,
 )

@@ -55,7 +55,7 @@ Without it, fit one signed scale to DFPT labels afterwards,
 `s = sum(Z_raw * Z_dft) / sum(Z_raw * Z_raw)`:
 
 ```bash
-python scripts/calibrate_born.py model.pt valid_BEC.xyz test_BEC.xyz
+deepmd-lr calibrate-born model.pt valid_BEC.xyz test_BEC.xyz
 ```
 
 - The scale is fitted on the first file and scored on the second. Atoms carry

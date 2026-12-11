@@ -18,8 +18,8 @@ This example ships no data. Convert your own into `data/bulk` and `data/slab`,
 or point `data_dict` wherever they already live:
 
 ```bash
-python ../../scripts/xyz_to_deepmd.py bulk.xyz -o data/bulk --valid-fraction 0.1
-python ../../scripts/xyz_to_deepmd.py slab.xyz -o data/slab --vacuum 52.0 \
+deepmd-lr xyz-to-deepmd bulk.xyz -o data/bulk --valid-fraction 0.1
+deepmd-lr xyz-to-deepmd slab.xyz -o data/slab --vacuum 52.0 \
     --valid-fraction 0.15
 ```
 

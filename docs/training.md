@@ -19,7 +19,7 @@ Three runs, each started from the one before
 
 ```bash
 dp --pt-expt train sr.json
-python scripts/graft_short_range.py \
+deepmd-lr graft-short-range \
     --short-range sr/model.ckpt.pt --input lr.json --out init.ckpt.pt
 dp --pt-expt train lr.json --init-model init.ckpt
 dp --pt-expt train ft.json --init-model lr/model.ckpt
@@ -133,7 +133,7 @@ out["charge"]               # per atom, after the total-charge projection
 |---|---|---|
 | no improvement over the baseline | little signal beyond the cutoff | check the [headroom](alpha-and-mesh.md#does-it-apply-to-your-data) |
 | no improvement, large headroom | `alpha` too small | raise `alpha` |
-| loss spikes when the long-range term starts | random charge head | `scripts/graft_short_range.py` |
+| loss spikes when the long-range term starts | random charge head | `deepmd-lr graft-short-range` |
 | charges grow without bound | the two terms trading off | raise the force weight |
 | virial off by a few % | mesh changing with the cell | use `mesh_dimensions` |
 | one multi-head branch stuck high | unequal gradient norms | set `gradient_max_norm` |

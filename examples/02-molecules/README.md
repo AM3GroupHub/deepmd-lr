@@ -37,7 +37,7 @@ per-frame condition comes from.
 molecules therefore means four systems, and the file has to be split:
 
 ```bash
-python ../../scripts/xyz_to_deepmd.py molecules.xyz -o data \
+deepmd-lr xyz-to-deepmd molecules.xyz -o data \
     --split-by-composition --valid-fraction 0.1
 ```
 

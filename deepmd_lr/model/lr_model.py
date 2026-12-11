@@ -388,7 +388,7 @@ def _strip_comments(block: dict) -> dict:
     """Drop DeePMD-kit's ``_comment`` annotation keys from a config block.
 
     ``dp train`` normalizes them away, but a raw config read straight from
-    JSON (``scripts/graft_short_range.py``, a hand-built ``get_model`` call)
+    JSON (``deepmd-lr graft-short-range``, a hand-built ``get_model`` call)
     still carries them, and the long-range term refuses unknown keys.
     """
     return {k: v for k, v in block.items() if not k.startswith("_comment")}
