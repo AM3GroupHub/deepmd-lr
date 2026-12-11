@@ -29,14 +29,14 @@ checking in your own data before anything else:
 - **Every frame holds the same atoms in the same order.** That is what lets the
   whole trajectory be *one* DeePMD system. If your file mixes species or atom
   counts, it must be split first — see [`02-molecules`](../02-molecules), or
-  `scripts/xyz_to_deepmd.py`, which refuses such a file with a clear message
+  `deepmd-lr xyz-to-deepmd`, which refuses such a file with a clear message
   rather than writing a silently wrong `type.raw`.
 - **The cell is fixed and fully periodic.** No `nopbc`, no slab correction.
 
 ## Step 1 — convert to a DeePMD dataset
 
 ```bash
-python ../../scripts/xyz_to_deepmd.py train-H2O_RPBE-D3.xyz -o data --valid-fraction 0.1
+deepmd-lr xyz-to-deepmd train-H2O_RPBE-D3.xyz -o data --valid-fraction 0.1
 ```
 
 ```

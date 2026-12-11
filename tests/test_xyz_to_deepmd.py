@@ -7,8 +7,6 @@ coordinates-only dataset. That failure is quiet: the conversion succeeds, the
 files look right, and training runs on nothing.
 """
 
-import importlib.util
-import pathlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,12 +14,7 @@ import pytest
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 
-_SPEC = importlib.util.spec_from_file_location(
-    "xyz_to_deepmd",
-    pathlib.Path(__file__).resolve().parents[1] / "scripts" / "xyz_to_deepmd.py",
-)
-x2d = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(x2d)
+from deepmd_lr.cli import xyz_to_deepmd as x2d
 
 
 def slab(n=12, cell_z=32.0, seed=0):

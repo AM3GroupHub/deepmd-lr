@@ -26,7 +26,7 @@ from frames that are not in `bulk.xyz`.
 In `clusters.xyz` the Hessian is a per-atom array, `hessian:R:216` in the
 header. Atom `i` carries its three rows of the `(3N, 3N)` matrix
 `d2E / dx_{i,a} dx_{j,b}`, in eV/Å², with columns atom-major (`3 j + b`).
-`scripts/xyz_to_deepmd.py` turns it into DeePMD-kit's `hessian.npy`. Any
+`deepmd-lr xyz-to-deepmd` turns it into DeePMD-kit's `hessian.npy`. Any
 teacher works if it writes its Hessian this way: `make_data.py` shows how, and
 checks the teacher's Hessian against finite differences of its own forces.
 
@@ -34,9 +34,9 @@ checks the teacher's Hessian against finite differences of its own forces.
 
 ```bash
 # 1. The two datasets, each split 80/20 into train and valid
-python ../../scripts/xyz_to_deepmd.py bulk.xyz -o data/main \
+deepmd-lr xyz-to-deepmd bulk.xyz -o data/main \
     --type-map present --valid-fraction 0.2
-python ../../scripts/xyz_to_deepmd.py clusters.xyz -o data/hessian \
+deepmd-lr xyz-to-deepmd clusters.xyz -o data/hessian \
     --type-map present --valid-fraction 0.2
 
 # 2. Train: about 2 minutes on one GB10

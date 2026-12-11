@@ -1,10 +1,9 @@
-#!/usr/bin/env python
 # SPDX-License-Identifier: MIT
 """Convert a trajectory into a DeePMD-kit training system.
 
-    python scripts/xyz_to_deepmd.py traj.xyz -o data
-    python scripts/xyz_to_deepmd.py dump.traj -o data --valid-fraction 0.2
-    python scripts/xyz_to_deepmd.py OUTCAR -o data --format vasp-out
+    deepmd-lr xyz-to-deepmd traj.xyz -o data
+    deepmd-lr xyz-to-deepmd dump.traj -o data --valid-fraction 0.2
+    deepmd-lr xyz-to-deepmd OUTCAR -o data --format vasp-out
 
 Reading goes through ``ase.io.read(..., index=":")``, so any format ASE knows
 works -- extxyz, ASE ``.traj``, VASP OUTCAR/XDATCAR, CP2K, Gaussian, and the
@@ -415,9 +414,11 @@ def write_system(out, indices, arrays, atype, type_map, periodic, hessian=None):
     (out / "type_map.raw").write_text("\n".join(type_map) + "\n")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        prog="deepmd-lr xyz-to-deepmd",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("input", help="trajectory in any format ASE can read")
     ap.add_argument("-o", "--out", required=True, help="dataset directory to write")
@@ -461,7 +462,7 @@ def main() -> None:
         action="store_true",
         help="write one system at <out> rather than <out>/train and <out>/valid",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     require_empty_output(pathlib.Path(args.out))
 

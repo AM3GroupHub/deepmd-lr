@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 # SPDX-License-Identifier: MIT
 """Graft a trained short-range checkpoint into a long-range model.
 
@@ -22,7 +21,7 @@ the warm start to leading order while keeping the charge head trainable.
 
 Usage
 -----
-    python scripts/graft_short_range.py \\
+    deepmd-lr graft-short-range \\
         --short-range run_stage1/model.ckpt.pt \\
         --input       input_joint.json \\
         --out         init_joint.ckpt.pt
@@ -82,8 +81,10 @@ def _scale_charge_head_output(state: dict, scale: float) -> int:
     return scaled
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(
+        prog="deepmd-lr graft-short-range", description=__doc__
+    )
     ap.add_argument("--short-range", required=True, help="warm-up checkpoint (.pt)")
     ap.add_argument("--input", required=True, help="the JOINT training input.json")
     ap.add_argument("--out", required=True, help="checkpoint to write")
@@ -100,7 +101,7 @@ def main() -> None:
         help="scale applied to the fresh charge output layer (default: "
         f"{DEFAULT_CHARGE_SCALE:g}); must be in (0, 1]",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     warm = torch.load(args.short_range, map_location="cpu", weights_only=False)
     warm_state = warm["model"]

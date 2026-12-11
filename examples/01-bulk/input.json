@@ -11,7 +11,7 @@
       "The whole periodic table, indexed so that a type IS the atomic",
       "number: hydrogen 1, oxygen 8. Index 0 is ASE's dummy \"X\", never",
       "assigned to an atom -- the price of indices being the numbers you",
-      "already know. scripts/xyz_to_deepmd.py writes this by default, so",
+      "already know. deepmd-lr xyz-to-deepmd writes this by default, so",
       "this list and every dataset's type_map.raw are the same list.",
       "",
       "Only H and O appear in this data. The other 116 types simply never",

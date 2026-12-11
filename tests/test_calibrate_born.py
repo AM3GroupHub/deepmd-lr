@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from scripts.calibrate_born import born_tensors, errors, fit_scale
+from deepmd_lr.cli.calibrate_born import born_tensors, errors, fit_scale
 
 from .test_ase_calculator import water_atoms
 from .test_joint_model import build

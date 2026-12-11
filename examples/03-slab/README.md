@@ -30,7 +30,7 @@ reference calculation contained **no z-periodicity at all**.
 ## Step 1 — convert, and pad the vacuum
 
 ```bash
-python ../../scripts/xyz_to_deepmd.py Li_LiFSI_interface.xyz -o data \
+deepmd-lr xyz-to-deepmd Li_LiFSI_interface.xyz -o data \
     --vacuum 52.0 --valid-fraction 0.15
 ```
 

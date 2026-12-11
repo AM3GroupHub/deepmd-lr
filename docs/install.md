@@ -1,21 +1,25 @@
 # Installing
 
-Use Python 3.11–3.13. Install the dependencies first and the package last,
-without them, so pip does not replace a chosen CUDA build of torch or
-DeePMD-kit. The recipe is for the tested aarch64 GB10 environment with
-CUDA 13; deepmd-kit 3.2.1 requires `torch==2.11.0.*`.
+Use Python 3.11–3.13. Install the PyTorch build for your CUDA first, so pip
+keeps it; DeePMD-kit 3.2.1 requires `torch==2.11.0.*`. For the tested aarch64
+GB10 with CUDA 13:
 
 ```bash
 pip install --index-url https://download.pytorch.org/whl/cu130 "torch==2.11.0+cu130"
-pip install "deepmd-kit==3.2.1"
-pip install "e3nn>=0.5.9" "vesin[torch]" mpich                    # deepmd's torch-path extras
-pip install "nvalchemi-toolkit-ops>=0.6.0" "warp-lang>=1.16.0"    # the PME engine
-pip install "dpdata>=0.2.7" "ase>=3.29" pytest pytest-cov ruff     # data, MD, dev tools
-pip install -e . --no-deps                                        # from the repository root
+pip install deepmd-lr
 ```
 
-- **The PyPI wheel needs `mpich`.** Without it
-  `import deepmd.pt_expt.descriptor` raises `PackageNotFoundError`.
+`deepmd-lr` brings DeePMD-kit 3.2.1 with its PyTorch backend (e3nn, vesin,
+warp), `nvalchemi-toolkit-ops`, ASE and `mpich`, which DeePMD-kit's wheel loads
+without declaring it.
+
+From a clone, for development (add `--no-deps` on an environment with a
+[source build](compression.md#building-the-cuda-operators) of DeePMD-kit):
+
+```bash
+pip install -e ".[test]" ruff
+```
+
 - **The wheel's DeePMD operators are CPU-only**, which suffices for the
   uncompressed path. The compressed backbone needs a
   [source build](compression.md#building-the-cuda-operators).
@@ -26,6 +30,7 @@ pip install -e . --no-deps                                        # from the rep
 ## Smoke test
 
 ```bash
+deepmd-lr --version
 python -c "
 import torch, warp, deepmd, deepmd_lr
 warp.init()
@@ -38,3 +43,21 @@ print('ok')
 
 This checks imports and GPU discovery only. [Tests](tests.md) exercise the
 kernels.
+
+## Releasing
+
+The version is `__version__` in `deepmd_lr/__init__.py`.
+
+```bash
+pip install build twine
+python -m build                                   # dist/*.tar.gz and dist/*.whl
+twine check dist/*
+twine upload --repository testpypi dist/*         # try it from TestPyPI first
+twine upload dist/*
+```
+
+Try the TestPyPI upload in a fresh environment before the real one:
+`pip install --index-url https://test.pypi.org/simple/ --extra-index-url
+https://pypi.org/simple/ deepmd-lr`, then `deepmd-lr --version`. A PyPI version
+cannot be uploaded twice: bump `__version__` for every release, and tag the
+commit `v<version>`.

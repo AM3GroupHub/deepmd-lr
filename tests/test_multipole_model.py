@@ -29,7 +29,6 @@ from deepmd_lr.lr.multipole import MultipoleLongRangeEnergy
 
 from .test_curriculum import (
     DPA4,
-    REPO,
     changed,
     dp_train,
     run_python,
@@ -607,7 +606,7 @@ def test_the_curriculum_through_the_cli(tmp_path):
         (folder / "input.json").write_text(json.dumps(cfg))
         if name == "lr":
             run_python(
-                str(REPO / "scripts" / "graft_short_range.py"),
+                "-m", "deepmd_lr.cli", "graft-short-range",
                 "--short-range", str(tmp_path / "sr" / "model.ckpt.pt"),
                 "--input", "input.json", "--out", "init.ckpt.pt",
                 cwd=folder,

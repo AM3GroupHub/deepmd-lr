@@ -1,8 +1,7 @@
-#!/usr/bin/env python
 # SPDX-License-Identifier: MIT
 """Fit the scale and sign of a ``dp_lr`` model's Born charges to DFPT labels.
 
-    python scripts/calibrate_born.py model.pt valid_BEC.xyz [test_BEC.xyz]
+    deepmd-lr calibrate-born model.pt valid_BEC.xyz [test_BEC.xyz]
 
 Training never supervises the charges, so the model's Born tensors are fixed
 only up to a scale, ``sqrt(eps_inf)``, and a sign, the charge branch. One
@@ -47,16 +46,18 @@ def errors(z, z_ref):
     return float(np.abs(d).mean()), float(np.sqrt((d**2).mean()))
 
 
-def main():
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        prog="deepmd-lr calibrate-born",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("model", help="dp_lr checkpoint")
     ap.add_argument("fit", help="labelled frames the scale is fitted on")
     ap.add_argument("test", nargs="?", help="held-out frames, scored at that scale")
     ap.add_argument("--key", default="BEC", help="per-atom array of the 9 labels")
     ap.add_argument("--device", default="cuda")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     from deepmd_lr.ase import LongRangeCalculator
 

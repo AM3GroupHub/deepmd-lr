@@ -70,7 +70,7 @@ prefactors anywhere else are refused.
 
 [Example 12](../examples/12-hessian) distils MACE-MH-1 on water this way. In
 an extxyz file a Hessian is the per-atom array `hessian`, which
-`scripts/xyz_to_deepmd.py` converts into `hessian.npy`.
+`deepmd-lr xyz-to-deepmd` converts into `hessian.npy`.
 
 ## The long-range term
 

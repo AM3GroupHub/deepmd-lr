@@ -4,7 +4,7 @@
 ``bulk.xyz`` holds periodic water frames with the teacher's energies and
 forces. ``clusters.xyz`` holds water clusters, cut from other frames of the
 same set, with the teacher's energies, forces and Hessians; the Hessian is
-the per-atom array ``hessian`` that ``scripts/xyz_to_deepmd.py`` converts.
+the per-atom array ``hessian`` that ``deepmd-lr xyz-to-deepmd`` converts.
 The teacher is MACE-MH-1, one head for everything, so both files describe
 one potential energy surface.
 
