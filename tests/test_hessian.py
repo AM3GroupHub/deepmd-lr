@@ -430,10 +430,14 @@ class TestLoss:
         assert again.hessian_rows == 7 and again.has_h
 
 
-def test_a_hessian_pseudo_head_trains_through_the_cli(tmp_path):
+@pytest.mark.parametrize(
+    "long_range", [True, False], ids=["long-range", "short-range"]
+)
+def test_a_hessian_pseudo_head_trains_through_the_cli(tmp_path, long_range):
     """``dp train`` with the model's own branch on plain data and a ``same_as``
     pseudo-head on frames that carry a teacher's Hessian: the Hessian term
-    is reported for the pseudo-head, and the run restarts."""
+    is reported for the pseudo-head, and the run restarts. The model may be
+    short-range only."""
     from .test_curriculum import dp_train, write_dataset
 
     plain = write_dataset(tmp_path / "plain")
@@ -452,7 +456,7 @@ def test_a_hessian_pseudo_head_trains_through_the_cli(tmp_path):
     np.save(labelled / "set.000/hessian.npy", np.stack(hessians))
 
     descriptor = {**copy.deepcopy(DESCRIPTOR), "precision": "float64"}
-    main = config(descriptor=descriptor)
+    main = config(descriptor=descriptor, long_range=long_range)
     main["type_map"] = "tm"
     main["descriptor"] = "des"
     ener = {"type": "ener_lr", "start_pref_e": 1.0, "limit_pref_e": 1.0}

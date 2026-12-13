@@ -33,6 +33,9 @@ another branch with a different long-range term:
   `charge_net` or `multipole_net` there, a different `alpha`,
   `fitting_net.dim_case_embd > 0` and a link to another `same_as` branch are
   all refused.
+- **A base without `long_range`** takes bare links, `{"same_as": "bulk"}`:
+  the same short-range model with its own data and loss, as a
+  [Hessian](hessian.md) pseudo-head needs.
 - **Keep `shared_dict` for the `type_map`:** a multi-task config needs one
   shared reference.
 - **Remove `stat_file`** when you add or change `same_as`. The offsets are
