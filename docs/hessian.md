@@ -66,6 +66,11 @@ prefactors anywhere else are refused.
   `long_range`, and the bare link `"hess": {"same_as": "main"}`.
 - **`rmse_h`** in `lcurve.out` is the rows' rms error.
 - **`hessian_rows`** of `3N` or more supervises every row.
+- **`hessian_row_seed`** (an integer, in the pseudo-head's loss) draws the
+  rows from a generator of their own, seeded with it and the training step.
+  Runs with the same seed then take the same rows at the same step, whatever
+  else they draw, as a sweep of `pref_h` needs; validation uses one fixed set
+  of rows. Without it the rows come from PyTorch's global generator.
 - **Clusters** take `"long_range": {"reciprocal": {"method": "isolated",
   "alpha": ...}}` in the pseudo-head, with the main branch's alpha.
 - **Prefactor:** start with `pref_h` near `pref_f` and watch both errors.

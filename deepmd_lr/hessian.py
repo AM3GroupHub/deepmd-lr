@@ -37,6 +37,7 @@ Hessian itself) and is a central difference, fourth order, of
 """
 
 import contextlib
+import hashlib
 import os
 from collections.abc import (
     Iterator,
@@ -428,12 +429,55 @@ def total_energy(
     return energy + long_range_energy(lr, coord, charge)
 
 
-def sample_rows(n_dof: int, k: int, device: Any) -> torch.Tensor:
+#: The training step being taken, for seeded rows (:func:`sample_rows`). The
+#: trainer hook of :mod:`deepmd_lr.loss` keeps it; :func:`set_step` sets it
+#: outside ``dp train``.
+_STEP = 0
+
+
+def set_step(step: int) -> None:
+    """Name the training step whose seeded rows the next calls draw."""
+    global _STEP
+    _STEP = int(step)
+
+
+def current_step() -> int:
+    """The training step set last (:func:`set_step`)."""
+    return _STEP
+
+
+def _row_seed(seed: int, step: int | None) -> int:
+    """A generator seed for ``(seed, step)``; ``step=None`` is the fixed draw
+    of an evaluation. A hash, so that no two pairs share their rows the way
+    ``seed + step`` would."""
+    which = "eval" if step is None else int(step)
+    digest = hashlib.sha256(f"deepmd_lr.hessian_rows:{int(seed)}:{which}".encode())
+    return int.from_bytes(digest.digest()[:8], "little") >> 1
+
+
+def sample_rows(
+    n_dof: int,
+    k: int,
+    device: Any,
+    *,
+    seed: int | None = None,
+    step: int | None = None,
+) -> torch.Tensor:
     """``k`` distinct row indices out of ``n_dof`` (all of them, in order,
-    when ``k >= n_dof``)."""
+    when ``k >= n_dof``).
+
+    Without ``seed`` they come from PyTorch's global generator, and so depend
+    on every other random call of the run. With ``seed`` they come from a
+    generator of their own, seeded by ``(seed, step)``: a function of the
+    step alone, the same in every run that shares the seed, and for
+    ``step=None`` one fixed set (an evaluation's).
+    """
     if k >= n_dof:
         return torch.arange(n_dof, device=device)
-    return torch.randperm(n_dof, device=device)[:k]
+    if seed is None:
+        return torch.randperm(n_dof, device=device)[:k]
+    generator = torch.Generator().manual_seed(_row_seed(seed, step))
+    return torch.randperm(n_dof, generator=generator)[:k].to(device)
 
 
 #: Atoms evaluated together when rows are taken as copies of the batch. Below

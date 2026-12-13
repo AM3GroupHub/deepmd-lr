@@ -58,7 +58,9 @@ the Hessian against a ``hessian`` label (``hessian.npy``, ``(3N, 3N)`` per
 frame in eV/A^2, e.g. a teacher's) by ``hessian_rows`` random rows per step
 rather than all ``3N``: each row is one more backward pass, and a full
 Hessian costs ``3N`` of them. The rows are drawn afresh every step, shared by
-the frames of the batch, and the term
+the frames of the batch (with ``hessian_row_seed`` by a generator of their
+own: the same rows at the same step in every run with that seed, and fixed
+rows in validation), and the term
 
     pref_h * mean (H_rows - H_label_rows)^2        (loss_func "mse")
 
@@ -116,6 +118,9 @@ class LongRangeEnergyLoss(EnergyLoss):
     hessian_rows
         Rows of each frame's Hessian supervised per step when
         ``start_pref_h``/``limit_pref_h`` are set; at least ``3N`` gives all.
+    hessian_row_seed
+        Draw those rows from a generator of their own, seeded with this and
+        the training step; None (default) uses PyTorch's global generator.
     **kwargs
         Everything :class:`EnergyLoss` takes.
     """
@@ -129,6 +134,7 @@ class LongRangeEnergyLoss(EnergyLoss):
         limit_pref_bec: float = 0.0,
         bec_scale: float = 1.0,
         hessian_rows: int = DEFAULT_HESSIAN_ROWS,
+        hessian_row_seed: int | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -141,6 +147,9 @@ class LongRangeEnergyLoss(EnergyLoss):
         if int(hessian_rows) < 1:
             raise ValueError(f"hessian_rows must be >= 1, got {hessian_rows!r}")
         self.hessian_rows = int(hessian_rows)
+        self.hessian_row_seed = (
+            None if hessian_row_seed is None else int(hessian_row_seed)
+        )
         self.start_pref_qn = float(start_pref_qn)
         self.limit_pref_qn = float(limit_pref_qn)
         self.has_qn = self.start_pref_qn != 0.0 or self.limit_pref_qn != 0.0
@@ -252,6 +261,7 @@ class LongRangeEnergyLoss(EnergyLoss):
         data["limit_pref_bec"] = self.limit_pref_bec
         data["bec_scale"] = self.bec_scale
         data["hessian_rows"] = self.hessian_rows
+        data["hessian_row_seed"] = self.hessian_row_seed
         return data
 
     @classmethod
@@ -264,6 +274,7 @@ class LongRangeEnergyLoss(EnergyLoss):
             "limit_pref_bec": data.pop("limit_pref_bec", 0.0),
             "bec_scale": data.pop("bec_scale", 1.0),
             "hessian_rows": data.pop("hessian_rows", DEFAULT_HESSIAN_ROWS),
+            "hessian_row_seed": data.pop("hessian_row_seed", None),
         }
         data["@class"] = "EnergyLoss"
         base = EnergyLoss.deserialize(data).serialize()
@@ -309,6 +320,7 @@ def install() -> None:
                         "'dp_lr' model"
                     )
                 _model.hessian_rows = loss.hessian_rows
+                _model.hessian_row_seed = loss.hessian_row_seed
             return loss
         return current(loss_params, start_lr, _ntypes, _model)
 
@@ -316,3 +328,18 @@ def install() -> None:
     get_loss.__wrapped__ = current  # type: ignore[attr-defined]
     get_loss.__doc__ = current.__doc__
     _training.get_loss = get_loss
+    _wrap_train_step(_training.Trainer)
+
+
+def _wrap_train_step(trainer_cls: Any) -> None:
+    """Tell :mod:`deepmd_lr.hessian` the step being taken, for seeded rows."""
+    from deepmd_lr.hessian import set_step
+
+    original = trainer_cls.train_step
+
+    def train_step(self: Any, task: Any, step: int) -> Any:
+        set_step(step)
+        return original(self, task, step)
+
+    train_step.__doc__ = original.__doc__
+    trainer_cls.train_step = train_step

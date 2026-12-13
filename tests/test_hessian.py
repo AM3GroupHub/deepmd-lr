@@ -320,6 +320,58 @@ class TestModel:
         assert not out["hessian_rows"].requires_grad
         assert "hessian_rows" not in build()(coord, atype, box=box)
 
+    def test_seeded_rows_are_a_function_of_the_step(self):
+        """With a seed the rows ignore the global generator: one set per
+        training step, the same in any run, and one fixed set in evaluation."""
+        from deepmd_lr.hessian import sample_rows, set_step
+
+        def rows(step, seed=5):
+            torch.rand(int(torch.randint(1, 9, ())))  # other draws of a run
+            return sample_rows(27, 4, "cpu", seed=seed, step=step).tolist()
+
+        torch.manual_seed(0)
+        first = [rows(s) for s in range(6)] + [rows(None)]
+        torch.manual_seed(1)
+        assert [rows(s) for s in range(6)] + [rows(None)] == first
+        assert len({tuple(r) for r in first}) == 7
+        assert all(len(set(r)) == 4 for r in first)
+        assert rows(0, seed=6) != first[0]
+        assert sample_rows(3, 4, "cpu", seed=5, step=0).tolist() == [0, 1, 2]
+
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        model = pseudo_head(build().train(), 4)
+        model.hessian_row_seed = 5
+        try:
+            for step in (0, 3):
+                set_step(step)
+                index = model(coord, atype, box=box)["hessian_row_index"]
+                assert index.tolist() == first[step]
+            model.eval()
+            for _ in range(2):
+                index = model(coord, atype, box=box)["hessian_row_index"]
+                assert index.tolist() == first[-1]
+        finally:
+            set_step(0)
+
+    def test_the_trainer_names_the_step(self):
+        """``dp train`` tells the sampler which step it is taking."""
+        from deepmd.pt_expt.train.training import Trainer
+
+        from deepmd_lr.hessian import current_step, set_step
+        from deepmd_lr.loss import _wrap_train_step
+
+        assert Trainer.train_step.__qualname__.startswith("_wrap_train_step")
+
+        class Fake:
+            def train_step(self, task, step):
+                return current_step()
+
+        _wrap_train_step(Fake)
+        try:
+            assert Fake().train_step(None, 41) == 41
+        finally:
+            set_step(0)
+
     def test_only_a_pseudo_head_takes_rows(self):
         """A Hessian loss on the main branch (or any branch that is not a
         ``same_as`` pseudo-head) is refused at the first step."""
@@ -428,6 +480,9 @@ class TestLoss:
             hessian_loss(hessian_rows=7).serialize()
         )
         assert again.hessian_rows == 7 and again.has_h
+        assert again.hessian_row_seed is None
+        seeded = hessian_loss(hessian_row_seed=3).serialize()
+        assert LongRangeEnergyLoss.deserialize(seeded).hessian_row_seed == 3
 
 
 @pytest.mark.parametrize(
@@ -473,6 +528,8 @@ def test_a_hessian_pseudo_head_trains_through_the_cli(tmp_path, long_range):
                 "start_pref_h": 1.0,
                 "limit_pref_h": 1.0,
                 "hessian_rows": 3,
+                # Seeded rows for one of the two cases, global for the other.
+                **({} if long_range else {"hessian_row_seed": 11}),
             },
         },
         "training": {
