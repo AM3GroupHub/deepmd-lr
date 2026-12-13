@@ -118,6 +118,7 @@ from deepmd_lr.fitting.multipole import (
     state_source,
 )
 from deepmd_lr.hessian import (
+    current_step,
     hessian_rows,
     sample_rows,
 )
@@ -608,6 +609,10 @@ class LongRangeEnergyModel(EnergyModel):
         #: the ``ener_lr`` loss when it supervises Hessians, never saved, and
         #: refused on anything but a ``same_as`` pseudo-head.
         self.hessian_rows = 0
+        #: Seed of those rows (``hessian_row_seed`` of the loss): the rows of
+        #: a training step are then a function of the seed and the step, and
+        #: an evaluation's are fixed. None draws from the global generator.
+        self.hessian_row_seed: int | None = None
 
     def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
         # The moment table is derived from descriptor weights, not a buffer.
@@ -1719,7 +1724,13 @@ class LongRangeEnergyModel(EnergyModel):
             # Only a pseudo-head computes them: its data alone carry labels.
             if not self._same_as_link:
                 raise ValueError(_HESSIAN_ROWS_BRANCH)
-            rows = sample_rows(3 * atype.shape[1], self.hessian_rows, coord.device)
+            rows = sample_rows(
+                3 * atype.shape[1],
+                self.hessian_rows,
+                coord.device,
+                seed=self.hessian_row_seed,
+                step=current_step() if self.training else None,
+            )
             out = dict(out)
             out["hessian_rows"] = hessian_rows(
                 self,

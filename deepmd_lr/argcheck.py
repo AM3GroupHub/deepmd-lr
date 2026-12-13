@@ -513,4 +513,11 @@ def ener_lr_loss_args() -> list[Argument]:
                  "`same_as` pseudo-head of the main branch, whose data are "
                  "the Hessian-labelled systems; elsewhere training refuses "
                  "at the first step."),
+        Argument("hessian_row_seed", [int, None], optional=True, default=None,
+                 doc="Draw the Hessian rows from a random generator of their "
+                 "own, seeded with this number and the training step. The "
+                 "rows of a step are then the same in every run with this "
+                 "seed, whatever else the runs draw (a sweep of `pref_h`), "
+                 "and validation uses one fixed set of rows. By default the "
+                 "rows come from PyTorch's global generator."),
     ]
