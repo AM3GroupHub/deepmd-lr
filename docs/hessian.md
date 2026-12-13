@@ -62,6 +62,8 @@ prefactors anywhere else are refused.
 }
 ```
 
+- **Short-range models** train the same way: a `dp_lr` main branch without
+  `long_range`, and the bare link `"hess": {"same_as": "main"}`.
 - **`rmse_h`** in `lcurve.out` is the rows' rms error.
 - **`hessian_rows`** of `3N` or more supervises every row.
 - **Clusters** take `"long_range": {"reciprocal": {"method": "isolated",

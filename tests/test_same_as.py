@@ -147,6 +147,22 @@ class TestExpansion:
         with pytest.raises(ValueError, match="is itself a `same_as` branch"):
             normalized(model)
 
+    def test_a_short_range_base_takes_a_bare_link(self):
+        """A base without ``long_range``: the link is the same short-range
+        model with its own data and loss (a Hessian pseudo-head)."""
+        model = pseudo_head_config()
+        del model["model_dict"]["bulk"]["long_range"]
+        model["model_dict"]["slab"] = {"same_as": "bulk"}
+        cfg, _ = normalized(model)
+        slab = cfg["model"]["model_dict"]["slab"]
+        assert not slab.get("long_range") and slab["same_as"] == "bulk"
+
+    def test_a_long_range_term_on_a_short_range_base_is_refused(self):
+        model = pseudo_head_config()
+        del model["model_dict"]["bulk"]["long_range"]
+        with pytest.raises(ValueError, match="cannot set one"):
+            normalized(model)
+
     def test_a_case_embedding_is_refused(self):
         """Two branches, two case indices, one shared buffer."""
         model = pseudo_head_config()

@@ -31,6 +31,10 @@ The invariant
     ``atomic_model``, **one** ``charge_fitting`` and, with a multipole head,
     **one** ``multipole_fitting`` per group.
 
+A base without a ``long_range`` block may have links too. Such a link writes
+nothing but ``same_as``: it is the same short-range model with its own data
+and loss, which is what a Hessian pseudo-head needs (docs/hessian.md).
+
 Everything here follows from that. Note in particular what it makes free:
 because there is literally one ``atomic_model`` object, the per-type energy
 offsets (``bias_atom_e``, ``out_bias``, ``out_std``) are one tensor, so
@@ -317,14 +321,15 @@ def expand_same_as(model_config: dict[str, Any]) -> dict[str, Any]:
         merged.pop("info", None)
         merged[SAME_AS_KEY] = base_key
 
-        long_range = copy.deepcopy(base.get("long_range") or {})
-        # Drop BOTH spellings before applying the branch's own, or an
-        # inherited `reciprocal` would survive alongside a branch-written
-        # legacy `pme` and the alias resolution would see two.
-        long_range.pop("reciprocal", None)
-        long_range.pop("pme", None)
-        long_range.update(branch.get("long_range") or {})
-        merged["long_range"] = long_range
+        if base.get("long_range"):
+            long_range = copy.deepcopy(base["long_range"])
+            # Drop BOTH spellings before applying the branch's own, or an
+            # inherited `reciprocal` would survive alongside a branch-written
+            # legacy `pme` and the alias resolution would see two.
+            long_range.pop("reciprocal", None)
+            long_range.pop("pme", None)
+            long_range.update(branch.get("long_range") or {})
+            merged["long_range"] = long_range
 
         for carried in ("model_branch_alias", "info"):
             if carried in branch:
@@ -353,6 +358,18 @@ def _validated_base(
     base = _resolved_base(model_dict, key, base_key)
     _check_link_keys(key, base_key, branch)
     own_long_range = branch.get("long_range") or {}
+    if not base.get("long_range"):
+        # A short-range base: the link is the same model with its own data and
+        # loss (a Hessian pseudo-head, docs/hessian.md), and has no long-range
+        # term to set.
+        if own_long_range:
+            raise ValueError(
+                f"branch {key!r}: {base_key!r} has no `long_range` block, so "
+                "this branch cannot set one. Drop the branch's `long_range`: "
+                "it is then the same short-range model with its own data and "
+                "loss."
+            )
+        return base
     base_alpha, branch_alpha = _alpha(base["long_range"]), _alpha(own_long_range)
     if own_long_range and base_alpha != branch_alpha:
         raise ValueError(
@@ -399,11 +416,6 @@ def _resolved_base(
             f"branch {key!r}: {base_key!r} has type {base.get('type')!r}, but "
             f"`{SAME_AS_KEY}` exists to vary the long-range term and only "
             "`dp_lr` has one."
-        )
-    if not base.get("long_range"):
-        raise ValueError(
-            f"branch {key!r}: {base_key!r} has no `long_range` block, so there "
-            "is nothing for this branch to differ in."
         )
     return base
 
