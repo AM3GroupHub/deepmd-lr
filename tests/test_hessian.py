@@ -460,6 +460,30 @@ class TestLoss:
         assert float(value) == pytest.approx(expected, rel=1e-12)
         assert float(more["rmse_h"]) == pytest.approx(expected**0.5, rel=1e-12)
 
+    def test_the_row_norm_sums_over_each_row(self):
+        """``hessian_norm: "row"`` is the squared error summed over each row
+        and averaged over rows and frames: 3N times the default mean, with
+        the reported error still per element."""
+        model = pseudo_head(build().train(), 4)
+        coord, atype, box, label = self.labelled(model)
+        out = model(coord, atype, box=box)
+        mean, more_mean = hessian_loss(hessian_rows=4).call(1e-3, 9, out, label)
+        row, more = hessian_loss(hessian_rows=4, hessian_norm="row").call(
+            1e-3, 9, out, label
+        )
+        rows, index = out["hessian_rows"], out["hessian_row_index"]
+        target = label["hessian"].reshape(2, 27, 27)[:, index]
+        expected = float(((rows - target) ** 2).sum(-1).mean())
+        assert float(row) == pytest.approx(expected, rel=1e-12)
+        assert float(row) == pytest.approx(27 * float(mean), rel=1e-12)
+        assert float(more["rmse_h"]) == pytest.approx(
+            float(more_mean["rmse_h"]), rel=1e-12
+        )
+
+    def test_an_unknown_norm_is_refused(self):
+        with pytest.raises(ValueError, match="hessian_norm"):
+            hessian_loss(hessian_norm="nonzero")
+
     def test_every_row_is_the_full_hessian_error(self):
         model = pseudo_head(build().train(), 1000)
         coord, atype, box, label = self.labelled(model)
@@ -483,6 +507,9 @@ class TestLoss:
         assert again.hessian_row_seed is None
         seeded = hessian_loss(hessian_row_seed=3).serialize()
         assert LongRangeEnergyLoss.deserialize(seeded).hessian_row_seed == 3
+        assert again.hessian_norm == "element"
+        by_row = hessian_loss(hessian_norm="row").serialize()
+        assert LongRangeEnergyLoss.deserialize(by_row).hessian_norm == "row"
 
 
 @pytest.mark.parametrize(

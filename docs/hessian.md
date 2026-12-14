@@ -71,6 +71,12 @@ prefactors anywhere else are refused.
   Runs with the same seed then take the same rows at the same step, whatever
   else they draw, as a sweep of `pref_h` needs; validation uses one fixed set
   of rows. Without it the rows come from PyTorch's global generator.
+- **`hessian_norm: "row"`** sums the squared error over each row instead of
+  averaging it over the row's `3N` elements (the default, `"element"`). A row
+  has about as many significant elements whatever the cell size, so the
+  default weakens the term as `1/N`; `"row"` weighs cells of different sizes
+  alike. It is `3N` times larger, so lower `pref_h` by about `3N` of the cell
+  it was tuned on. `rmse_h` stays per element.
 - **Clusters** take `"long_range": {"reciprocal": {"method": "isolated",
   "alpha": ...}}` in the pseudo-head, with the main branch's alpha.
 - **Prefactor:** start with `pref_h` near `pref_f` and watch both errors.
