@@ -520,4 +520,13 @@ def ener_lr_loss_args() -> list[Argument]:
                  "seed, whatever else the runs draw (a sweep of `pref_h`), "
                  "and validation uses one fixed set of rows. By default the "
                  "rows come from PyTorch's global generator."),
+        Argument("hessian_norm", str, optional=True, default="element",
+                 doc="How the Hessian term is normalised. `element` (default): "
+                 "the mean over all 3N elements of the sampled rows. `row`: "
+                 "the sum over each row, averaged over rows and frames, 3N "
+                 "times the mean. A row has about as many significant "
+                 "elements whatever the cell size, so `element` weakens the "
+                 "term as 1/N and `row` weighs cells of different sizes "
+                 "alike; with `row`, lower `pref_h` by about 3N of the cell "
+                 "it was tuned on. `rmse_h` stays per element."),
     ]

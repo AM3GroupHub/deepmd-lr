@@ -64,7 +64,11 @@ rows in validation), and the term
 
     pref_h * mean (H_rows - H_label_rows)^2        (loss_func "mse")
 
-estimates the full Hessian's mean square error without bias. The model
+estimates the full Hessian's mean square error without bias. A row has about
+as many significant elements whatever the cell size, so this mean over all
+``3N`` of them weakens as ``1/N``; ``hessian_norm: "row"`` sums over each row
+instead (and averages over rows and frames), ``3N`` times the mean, which
+weighs cells of different sizes alike. The model
 computes them (:mod:`deepmd_lr.hessian`) only when this loss asks it to, and
 only as a ``same_as`` pseudo-head of the main branch, whose data are the
 Hessian-labelled systems: then no other system loads a ``(3N)^2`` label or
@@ -98,6 +102,8 @@ HESSIAN_KEY = "hessian"
 
 #: Rows per step when ``hessian_rows`` is not given.
 DEFAULT_HESSIAN_ROWS = 4
+#: ``hessian_norm``: the mean over a row's elements, or their sum.
+HESSIAN_NORMS = ("element", "row")
 
 
 class LongRangeEnergyLoss(EnergyLoss):
@@ -121,6 +127,10 @@ class LongRangeEnergyLoss(EnergyLoss):
     hessian_row_seed
         Draw those rows from a generator of their own, seeded with this and
         the training step; None (default) uses PyTorch's global generator.
+    hessian_norm
+        ``"element"`` (default): the mean over the rows' elements. ``"row"``:
+        the sum over each row, averaged over rows and frames, which does not
+        weaken with the cell size.
     **kwargs
         Everything :class:`EnergyLoss` takes.
     """
@@ -135,6 +145,7 @@ class LongRangeEnergyLoss(EnergyLoss):
         bec_scale: float = 1.0,
         hessian_rows: int = DEFAULT_HESSIAN_ROWS,
         hessian_row_seed: int | None = None,
+        hessian_norm: str = "element",
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -146,6 +157,11 @@ class LongRangeEnergyLoss(EnergyLoss):
             raise ValueError(f"bec_scale must be positive, got {bec_scale!r}")
         if int(hessian_rows) < 1:
             raise ValueError(f"hessian_rows must be >= 1, got {hessian_rows!r}")
+        if hessian_norm not in HESSIAN_NORMS:
+            raise ValueError(
+                f"hessian_norm must be one of {HESSIAN_NORMS}, got {hessian_norm!r}"
+            )
+        self.hessian_norm = hessian_norm
         self.hessian_rows = int(hessian_rows)
         self.hessian_row_seed = (
             None if hessian_row_seed is None else int(hessian_row_seed)
@@ -242,7 +258,10 @@ class LongRangeEnergyLoss(EnergyLoss):
             diff = xp.astype(rows - xp.take(label, index, axis=1), loss.dtype)
             pref = scheduled(self.start_pref_h, self.limit_pref_h)
             l2, l1 = xp.mean(diff * diff), xp.mean(xp.abs(diff))
-            loss = loss + found * pref * (l1 if absolute else l2)
+            # "row": the sum over each row's 3N elements instead of their mean.
+            # The errors reported below stay per element either way.
+            per_row = n_dof if self.hessian_norm == "row" else 1
+            loss = loss + found * pref * per_row * (l1 if absolute else l2)
             more_loss["rmse_h"] = self.display_if_exist(xp.sqrt(l2), found)
             if mae or absolute:
                 more_loss["mae_h"] = self.display_if_exist(l1, found)
@@ -262,6 +281,7 @@ class LongRangeEnergyLoss(EnergyLoss):
         data["bec_scale"] = self.bec_scale
         data["hessian_rows"] = self.hessian_rows
         data["hessian_row_seed"] = self.hessian_row_seed
+        data["hessian_norm"] = self.hessian_norm
         return data
 
     @classmethod
@@ -275,6 +295,7 @@ class LongRangeEnergyLoss(EnergyLoss):
             "bec_scale": data.pop("bec_scale", 1.0),
             "hessian_rows": data.pop("hessian_rows", DEFAULT_HESSIAN_ROWS),
             "hessian_row_seed": data.pop("hessian_row_seed", None),
+            "hessian_norm": data.pop("hessian_norm", "element"),
         }
         data["@class"] = "EnergyLoss"
         base = EnergyLoss.deserialize(data).serialize()
