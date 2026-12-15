@@ -429,7 +429,15 @@ class LongRangeCalculator(Calculator):
         if "charge" in out:
             self.results["charges"] = out["charge"].reshape(-1).detach().cpu().numpy()
         # Atomic moments of a model with a multipole head, in e A and e A^2.
-        for key, name in (("dipole", "dipoles"), ("quadrupole", "quadrupoles")):
+        # With induced dipoles: those in e A, the polarizabilities in
+        # e A^2/V and the long-range field at the atoms in V/A.
+        for key, name in (
+            ("dipole", "dipoles"),
+            ("quadrupole", "quadrupoles"),
+            ("induced_dipole", "induced_dipoles"),
+            ("polarizability", "polarizabilities"),
+            ("field", "field"),
+        ):
             if key in out:
                 self.results[name] = out[key][0].detach().cpu().numpy()
 

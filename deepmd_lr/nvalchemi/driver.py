@@ -483,6 +483,13 @@ def evaluate_partitioned(
         -- the last is what :func:`_charge_response_force` backpropagates
         through each partition's charge head.
     """
+    if getattr(model, "has_induced", False):
+        raise NotImplementedError(
+            "induced dipoles are not supported by the MD engine yet: their "
+            "field is summed over explicit k-vectors on one device. Use "
+            "deepmd_lr.ase.LongRangeCalculator, which runs the model's own "
+            "forward."
+        )
     charge_filter = _validated(
         model, pbc, long_range_energy, charge_filter, compute_born
     )

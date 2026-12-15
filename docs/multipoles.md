@@ -86,6 +86,45 @@ Z_i  +=  sum_j d mu_j / d r_i
 - The Born loss (`pref_bec`) and field forces include it, also with
   [bridging](short-contacts.md) or `charge_shield`.
 
+## Induced dipoles
+
+`long_range.induced_dipole` gives every atom a polarizability `alpha_i` and a
+dipole induced by the long-range field, after Kim et al., arXiv:2605.05746:
+
+```json
+"long_range": {
+    "charge_net":     {"neuron": [64, 64]},
+    "induced_dipole": {"neuron": [64, 64], "anisotropic": true},
+    "reciprocal":     {"alpha": 0.4, "mesh_dimensions": [20, 20, 20]}
+}
+```
+
+```
+E_i = -dE_lr / d mu_i          d_mu_i = alpha_i E_i          U = -1/2 sum_i E_i . alpha_i E_i
+```
+
+- `E_i` is the field of the model's charges, dipoles and quadrupoles at the
+  atom, smooth part only. The response is linear, not self-consistent: the
+  induced dipoles do not enter the sum. `multipole_net` is optional.
+- `anisotropic: true` (default) gives a symmetric 3 x 3 `alpha_i`: a number
+  times the identity plus the descriptor's `l = 2` channels. It needs a
+  `dpa4` whose last degree is at least 2, or a `dpa4c`. `false` gives one
+  number per atom.
+- `alpha_scale` (default 0.01) multiplies the head's output. `positive: true`
+  squares the result, so that `U` cannot be positive. The other keys are the
+  charge head's.
+- The Born tensor gains `sum_j d(d_mu_j) / d r_i`, exact in a periodic cell;
+  it sums to zero over the atoms.
+- Outputs: `induced_dipole` in e Å (scaled by `eps_inf` like the dipoles),
+  `polarizability` in e Å²/V (times 14.3996 for Å³) and `field` in V/Å, both
+  the model's own; in the ASE calculator `induced_dipoles`,
+  `polarizabilities` and `field`.
+- The field is an explicit sum over k-vectors whatever `reciprocal.method`
+  is, so it suits cells of training size (atoms times k-vectors at most
+  1.3e8). The MD engine, compressed models and Hessians refuse it.
+- For the same charges, moments and polarizabilities the field agrees with
+  mace-er's to 2e-10 V/Å.
+
 ## Training and MD
 
 - SR → LR → FT works as before: the graft starts the multipole head small,

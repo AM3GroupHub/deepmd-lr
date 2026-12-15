@@ -350,10 +350,10 @@ def check_ready(model: Any) -> None:
             "from spline tables through a CUDA operator with a first-order "
             "backward only. Compute Hessians on the uncompressed model."
         )
-    if getattr(model, "has_multipoles", False):
+    if getattr(model, "has_multipoles", False) or getattr(model, "has_induced", False):
         raise NotImplementedError(
-            "Hessians with a multipole head are not supported yet; the "
-            "long-range chain rule covers charges only"
+            "Hessians with a multipole head or induced dipoles are not "
+            "supported yet; the long-range chain rule covers charges only"
         )
 
 

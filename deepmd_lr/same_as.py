@@ -221,6 +221,16 @@ def _validated_charge_owner(
             f"{owner!r}'s in {differing}. One multipole head has one "
             "configuration; write it identically on both branches."
         )
+    from deepmd_lr.model.lr_model import INDUCED_KEY
+
+    # The induced dipoles too: one polarizability head, or none.
+    if branch["long_range"].get(INDUCED_KEY) != base["long_range"].get(INDUCED_KEY):
+        raise ValueError(
+            f"branch {key!r}: its `{INDUCED_KEY}` block differs from "
+            f"{owner!r}'s. The polarizability head is shared with the charge "
+            "head; write the block identically on both branches, or on "
+            "neither."
+        )
     if _alpha(base["long_range"]) != _alpha(branch["long_range"]):
         raise ValueError(
             f"branch {key!r}: alpha differs from {owner!r}. One charge head "
@@ -550,6 +560,7 @@ def _alias_groups(wrapper: Any) -> None:
             link.atomic_model = base.atomic_model
             link.charge_fitting = base.charge_fitting
             link.multipole_fitting = base.multipole_fitting
+            link.induced_fitting = base.induced_fitting
             # A plain bool: assigning a Module here would register a submodule
             # and recurse into the state dict.
             link._same_as_link = True
@@ -563,6 +574,7 @@ def _alias_groups(wrapper: Any) -> None:
             _require_shared_descriptor(wrapper, owner, key)
             wrapper.model[key].charge_fitting = head
             wrapper.model[key].multipole_fitting = moments
+            wrapper.model[key].induced_fitting = wrapper.model[owner].induced_fitting
 
 
 def install() -> None:

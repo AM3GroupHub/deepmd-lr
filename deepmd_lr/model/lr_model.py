@@ -84,6 +84,7 @@ from deepmd.pt_expt.model.model import (
 
 from deepmd_lr.born import (
     born_charges,
+    dipole_born_response,
     screening_factor,
 )
 from deepmd_lr.charge_shield import (
@@ -117,10 +118,17 @@ from deepmd_lr.fitting.multipole import (
     equivariant_channels,
     state_source,
 )
+from deepmd_lr.fitting.polarizability import (
+    polarizability_from,
+)
 from deepmd_lr.hessian import (
     current_step,
     hessian_rows,
     sample_rows,
+)
+from deepmd_lr.lr.induced import (
+    induced_dipoles,
+    long_range_field,
 )
 from deepmd_lr.lr.multipole import (
     build_term,
@@ -183,7 +191,7 @@ _RETIRED_ZBL_KEY = "zbl"
 
 _NO_ZBL = (
     "the `zbl` block is gone: DeePMD-kit's own short-contact treatment now "
-    "covers DPA4C, so set `bridging_method` (\"zbl\" or \"nlh\") on the model "
+    'covers DPA4C, so set `bridging_method` ("zbl" or "nlh") on the model '
     "instead and train with it. The charges of an atom in a short contact "
     "are still switched off (`long_range.charge_shield`). A model trained "
     "with a `zbl` block is unchanged where it was fitted: remove the block "
@@ -330,6 +338,10 @@ CHARGE_SHIELD_KEY = "charge_shield"
 #: quadrupole) beside its charge.
 MULTIPOLE_KEY = "multipole_net"
 
+#: Key in ``long_range``: the head giving every atom a polarizability, and
+#: with it a dipole induced by the long-range field.
+INDUCED_KEY = "induced_dipole"
+
 #: Key in ``long_range``: true freezes the short-range model, so that only the
 #: charge head trains.
 CHARGE_HEAD_ONLY_KEY = "train_charge_head_only"
@@ -454,6 +466,9 @@ class _Charges(NamedTuple):
     #: envelope; None without one (and the quadrupole below ``lmax`` 2).
     dipole: torch.Tensor | None = None
     quadrupole: torch.Tensor | None = None
+    #: Atomic polarizabilities ``(nf, nloc)`` or ``(nf, nloc, 3, 3)`` of a
+    #: model with induced dipoles, weighted as the moments are; else None.
+    polarizability: torch.Tensor | None = None
 
     @property
     def moments(self) -> dict[str, torch.Tensor]:
@@ -566,6 +581,10 @@ class LongRangeEnergyModel(EnergyModel):
         #: The head giving every atom a dipole (and a quadrupole) beside its
         #: charge (``long_range.multipole_net``), or None.
         self.multipole_fitting = None
+        #: The head giving every atom a polarizability, and with it a dipole
+        #: induced by the long-range field (``long_range.induced_dipole``),
+        #: or None.
+        self.induced_fitting = None
         #: The radial table a compressed DPA4C's moments come from, built on
         #: first use (not a module: it is a function of the weights).
         self._moment_table = None
@@ -674,6 +693,19 @@ class LongRangeEnergyModel(EnergyModel):
         """Whether the atoms carry dipoles (and quadrupoles) in the
         long-range term."""
         return self.multipole_fitting is not None
+
+    @property
+    def has_induced(self) -> bool:
+        """Whether the atoms carry dipoles induced by the long-range field."""
+        return self.induced_fitting is not None
+
+    @property
+    def equivariant_lmax(self) -> int:
+        """The highest degree of the descriptor's equivariant features a head
+        reads: the multipole head's moments and an anisotropic
+        polarizability's ``l = 2`` part; 0 for none."""
+        heads = (self.multipole_fitting, self.induced_fitting)
+        return max((int(head.lmax) for head in heads if head is not None), default=0)
 
     def long_range_energy_for(
         self, cell: Any, pbc: Any, settings: dict[str, Any] | None = None
@@ -828,6 +860,7 @@ class LongRangeEnergyModel(EnergyModel):
         )
         model.trained_charge_filter = trained_filter
         model.multipole_fitting = cls._build_multipole(data, descriptor)
+        model.induced_fitting = cls._build_induced(data, descriptor)
         block = data.get(LONG_RANGE_KEY) or {}
         if charge_fitting is not None:
             model.set_charge_shield(block.get(CHARGE_SHIELD_KEY))
@@ -885,6 +918,17 @@ class LongRangeEnergyModel(EnergyModel):
             descriptor, int(settings.get("lmax", 1))
         )
         return BaseFitting.get_class_by_type("multipole")(**settings)
+
+    @classmethod
+    def _build_induced(cls, data: dict, descriptor: Any) -> Any:
+        """The polarizability head of ``long_range.induced_dipole``, or None."""
+        settings = (data.get(LONG_RANGE_KEY) or {}).get(INDUCED_KEY)
+        if settings is None:
+            return None
+        settings = cls._head_settings(settings, data, descriptor)
+        if settings.get("anisotropic", True):
+            settings["channels"] = equivariant_channels(descriptor, 2)[1]
+        return BaseFitting.get_class_by_type("polarizability")(**settings)
 
     def _predict_charges(
         self,
@@ -991,12 +1035,12 @@ class LongRangeEnergyModel(EnergyModel):
                     edge_mask=graph.edge_mask,
                     n_node=graph.n_node,
                 )
-                if self.has_multipoles and "equivariant" not in captured:
+                if self.equivariant_lmax and "equivariant" not in captured:
                     # The compressed kernel ran: it keeps its moments on the
                     # device, so the head's come from the radial table.
                     if self._moment_table is None:
                         self._moment_table = MomentTable(
-                            descriptor, self.multipole_fitting.lmax
+                            descriptor, self.equivariant_lmax
                         )
                     captured["equivariant"] = self._moment_table(
                         graph, atype_flat, self._compressed_charge_spin,
@@ -1008,7 +1052,7 @@ class LongRangeEnergyModel(EnergyModel):
         try:
             with contextlib.ExitStack() as stack:
                 stack.enter_context(_hooked(descriptor, "call_graph", capture))
-                if self.has_multipoles:
+                if self.equivariant_lmax:
                     source = state_source(descriptor)
                     unhooked_state = getattr(descriptor, source.method)
 
@@ -1321,7 +1365,44 @@ class LongRangeEnergyModel(EnergyModel):
         if envelope is not None:
             local = envelope * (raw + shift.detach()[:, None])
         dipole, quadrupole = self._moments(features, atype, equivariant, weight)
-        return _Charges(projected, raw, local, shift, envelope, dipole, quadrupole)
+        polarizability = self._polarizability(features, atype, equivariant, weight)
+        return _Charges(
+            projected, raw, local, shift, envelope, dipole, quadrupole, polarizability
+        )
+
+    def _polarizability(
+        self,
+        features: torch.Tensor,
+        atype: torch.Tensor,
+        equivariant: torch.Tensor | None,
+        weight: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Atomic polarizabilities ``(nf, nloc)``, or ``(nf, nloc, 3, 3)`` for
+        an anisotropic head, weighted as the charges are (mask and
+        short-contact envelope); None without induced dipoles."""
+        head = self.induced_fitting
+        if head is None:
+            return None
+        tensors = None
+        if head.anisotropic:
+            if equivariant is None:
+                raise NotImplementedError(
+                    "an anisotropic polarizability needs the descriptor's "
+                    "equivariant node state, which only the shared backbone "
+                    "capture carries; this evaluation took a path without it"
+                )
+            _, tensors = cartesian_features(backbone(self).descriptor, equivariant, 2)
+        coefficient = head.call_graph(features, atype.reshape(-1))[head.var_name]
+        alpha = polarizability_from(
+            coefficient, tensors, head.alpha_scale, head.positive
+        )
+        nf, nloc = atype.shape[0], atype.shape[1]
+        alpha = alpha.reshape(nf, nloc, *alpha.shape[1:])
+        if weight is not None:
+            alpha = alpha * weight.to(alpha.dtype).reshape(
+                nf, nloc, *([1] * (alpha.dim() - 2))
+            )
+        return alpha
 
     def _moments(
         self,
@@ -1432,9 +1513,13 @@ class LongRangeEnergyModel(EnergyModel):
         if result["born"] is not None:
             out["born_charge"] = result["born"]
         # Screened like the charges: sqrt(eps_inf) times the model's own.
-        for key in ("dipole", "quadrupole"):
+        for key in ("dipole", "quadrupole", "induced_dipole"):
             if result.get(key) is not None:
                 out[key] = result[key] * screening_factor(self.eps_inf)
+        # The model's own, unscreened: what the induced energy was taken with.
+        for key in ("polarizability", "field"):
+            if result.get(key) is not None:
+                out[key] = result[key]
         return out
 
     def _charge_filter_for(
@@ -1514,6 +1599,20 @@ class LongRangeEnergyModel(EnergyModel):
         atom_energy = term(
             geometry.coord, charge, geometry.box, mask=mask, **charges.moments
         )
+        field = induced = None
+        if self.has_induced:
+            if _is_compressed(self):
+                raise NotImplementedError(
+                    "induced dipoles are not supported on a compressed model "
+                    "yet; evaluate the uncompressed one"
+                )
+            # The field of the moments the energy above was summed with, and
+            # every atom's linear response to it (`deepmd_lr.lr.induced`).
+            field = long_range_field(
+                term, geometry.coord, charge, geometry.box, mask, **charges.moments
+            )
+            induced, response = induced_dipoles(field, charges.polarizability)
+            atom_energy = atom_energy + response.unsqueeze(-1).to(atom_energy.dtype)
         edge_vec = shared["edge_vec"]
         total = atom_energy.sum()
         if deferred:
@@ -1555,8 +1654,23 @@ class LongRangeEnergyModel(EnergyModel):
                     None if charges.dipole is None else charges.dipole.reshape(-1, 3)
                 ),
             )
+        if born is not None and induced is not None:
+            # The induced dipoles move with every atom: through the field's
+            # own geometry (the coordinate leaf) and through the charges,
+            # moments and polarizabilities (the edge vectors).
+            born = born + screening_factor(self.eps_inf) * dipole_born_response(
+                induced.reshape(-1, 3),
+                edge_vec,
+                shared["edge_index"],
+                shared["edge_mask"],
+                nf * nloc,
+                create_graph,
+                coord=geometry.leaf,
+            ).reshape(nf, nloc, 3, 3).to(born.dtype)
+            if not create_graph:
+                born = born.detach()
         virial = (-grad_eps).reshape(nf, 3, 3) + response_virial.reshape(nf, 3, 3)
-        if self.has_multipoles:
+        if self.has_multipoles or self.has_induced:
             # With moments that are tensors, neither half is invariant under
             # a rotation on its own: turning the atoms at fixed dipoles
             # changes the energy, and so does turning the dipoles. The strain
@@ -1573,6 +1687,9 @@ class LongRangeEnergyModel(EnergyModel):
             "born": born,
             "dipole": charges.dipole,
             "quadrupole": charges.quadrupole,
+            "induced_dipole": induced,
+            "polarizability": charges.polarizability,
+            "field": field,
         }
 
     def _direct_long_range(
@@ -1591,11 +1708,12 @@ class LongRangeEnergyModel(EnergyModel):
         that deferred its backward and still left no capture gets its
         short-range force and virial here, from a backward of its own."""
         self._refuse_compressed_fallback()
-        if self.has_multipoles:
+        if self.has_multipoles or self.has_induced:
             raise NotImplementedError(
-                "a model with a multipole head needs the shared backbone "
-                "capture, but this forward took the fallback path, so the "
-                "descriptor's equivariant node state was not captured"
+                "a model with a multipole head or induced dipoles needs the "
+                "shared backbone capture, but this forward took the fallback "
+                "path, so the descriptor's equivariant node state was not "
+                "captured"
             )
         if self.compute_born:
             # No captured `edge_vec`, so no cheap route to Z. Notably taken
@@ -1803,7 +1921,14 @@ class LongRangeEnergyModel(EnergyModel):
                 out[key] = short_range[key] + long_range[key]
         out["charge"] = long_range["charge"]
         out["charge_projection_shift"] = long_range["charge_projection_shift"]
-        for key in ("born_charge", "dipole", "quadrupole"):
+        for key in (
+            "born_charge",
+            "dipole",
+            "quadrupole",
+            "induced_dipole",
+            "polarizability",
+            "field",
+        ):
             if key in long_range:
                 out[key] = long_range[key]
         out["energy_long_range"] = long_range["energy"]
@@ -2148,6 +2273,8 @@ class LongRangeEnergyModel(EnergyModel):
             }
             if self.has_multipoles:
                 data[LONG_RANGE_KEY][MULTIPOLE_KEY] = self.multipole_fitting.serialize()
+            if self.has_induced:
+                data[LONG_RANGE_KEY][INDUCED_KEY] = self.induced_fitting.serialize()
             if self.trained_charge_filter is not None:
                 data[LONG_RANGE_KEY]["charge_filter"] = list(self.trained_charge_filter)
             if self.charge_shield is not None:
@@ -2172,6 +2299,8 @@ class LongRangeEnergyModel(EnergyModel):
             model.charge_fitting = BaseFitting.deserialize(block["charge_net"])
             if block.get(MULTIPOLE_KEY) is not None:
                 model.multipole_fitting = BaseFitting.deserialize(block[MULTIPOLE_KEY])
+            if block.get(INDUCED_KEY) is not None:
+                model.induced_fitting = BaseFitting.deserialize(block[INDUCED_KEY])
             settings = block.get(RECIPROCAL_KEY, block.get(_LEGACY_RECIPROCAL_KEY))
             model.long_range_energy = build_term(settings, model.has_multipoles)
             model.trained_charge_filter = check_charge_filter(

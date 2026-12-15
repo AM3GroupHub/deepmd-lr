@@ -43,6 +43,7 @@ Each name is `tests/test_<name>.py`.
 | `bridging`, `bridging_gpu` | DeePMD-kit's bridging in a `dp_lr` model, the charge shield, forces and Born tensors, every evaluation route, `.pt2` exports |
 | `dpa4c_blocks` | a DPA4C of several blocks: reach, forces, Hessian, partitions, the compression refusal |
 | `multipole_term`, `multipole_model`, `moment_table` | multipole energies against references, covariance, forces, Born tensors, the compressed moments |
+| `induced_dipole` | the field against the energy's slope, the induced energy, forces, virial and Born tensor by finite differences |
 | `dpa4` | the model on DPA4: forces, training, bridging, partitions, Born tensor, refusals |
 | `multi_task`, `same_as`, `charge_same_as` | branch expansion and parameter sharing |
 
