@@ -64,6 +64,10 @@ prefactors anywhere else are refused.
 
 - **Short-range models** train the same way: a `dp_lr` main branch without
   `long_range`, and the bare link `"hess": {"same_as": "main"}`.
+- **Memory:** the loss builds the rows one pass at a time and sends each
+  pass into the weights before building the next, so memory does not grow
+  with `hessian_rows`. The gradient is the same as one backward over all rows,
+  to round-off.
 - **`rmse_h`** in `lcurve.out` is the rows' rms error.
 - **`hessian_rows`** of `3N` or more supervises every row.
 - **`hessian_row_seed`** (an integer, in the pseudo-head's loss) draws the
@@ -103,17 +107,20 @@ only; it is a central difference of exact second derivatives.
 ## Cost
 
 One training step with `hessian_rows` k: float64 DPA4C (32 channels) with
-PME, one frame of water, GB10.
+PME, one frame of water, GB10. Another job shared the GPU during the
+measurement, so the times are upper bounds.
 
 | atoms | k = 0 | k = 1 | k = 4 | k = 16 | peak GiB at k = 16 |
 |---:|---:|---:|---:|---:|---:|
-| 60 | 41 ms | 160 ms | 217 ms | 525 ms | 3.1 |
-| 192 | 67 ms | 229 ms | 496 ms | 1687 ms | 8.0 |
-| 480 | 132 ms | 434 ms | 1040 ms | 3269 ms | 14.5 |
+| 60 | 70 ms | 277 ms | 389 ms | 883 ms | 2.5 |
+| 192 | 92 ms | 373 ms | 771 ms | 2882 ms | 3.4 |
+| 480 | 184 ms | 722 ms | 1701 ms | 6222 ms | 4.2 |
 
-The first row carries the fixed cost. With `model_prob` 0.2 on the
-pseudo-head, k = 4 at 192 atoms costs about 2.3 times the plain step on
-average.
+The first row carries the fixed cost. A pass takes as many rows as copies
+of the frame fit in 1024 atoms (17 at 60 atoms, 5 at 192, 2 at 480), and
+the peak stops growing once the passes are full: 4.2 GiB at 480 atoms for
+k = 4 and k = 16 alike. With `model_prob` 0.2 on the pseudo-head, k = 4 at
+192 atoms costs about 2.5 times the plain step on average.
 
 ## Not supported
 

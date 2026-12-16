@@ -118,6 +118,7 @@ from deepmd_lr.fitting.multipole import (
     state_source,
 )
 from deepmd_lr.hessian import (
+    RowPasses,
     current_step,
     hessian_rows,
     sample_rows,
@@ -1719,9 +1720,10 @@ class LongRangeEnergyModel(EnergyModel):
             out = self._combine(short_range, long_range)
         if self.hessian_rows > 0:
             # A Hessian loss: k rows of every frame's Hessian, one index set
-            # for the batch; differentiable in the weights in training, and
-            # reported in evaluation too, for the loss's validation rows.
-            # Only a pseudo-head computes them: its data alone carry labels.
+            # for the batch. In training, the passes that build them, which
+            # the loss takes one at a time into the weights; in evaluation,
+            # the rows, for the loss's validation display. Only a pseudo-head
+            # computes them: its data alone carry labels.
             if not self._same_as_link:
                 raise ValueError(_HESSIAN_ROWS_BRANCH)
             rows = sample_rows(
@@ -1731,8 +1733,7 @@ class LongRangeEnergyModel(EnergyModel):
                 seed=self.hessian_row_seed,
                 step=current_step() if self.training else None,
             )
-            out = dict(out)
-            out["hessian_rows"] = hessian_rows(
+            passes = RowPasses(
                 self,
                 coord,
                 atype,
@@ -1741,8 +1742,9 @@ class LongRangeEnergyModel(EnergyModel):
                 charge_spin=charge_spin,
                 fparam=fparam,
                 aparam=aparam,
-                create_graph=self.training,
             )
+            out = dict(out)
+            out["hessian_rows"] = passes if self.training else passes.all()
             out["hessian_row_index"] = rows
         return out
 

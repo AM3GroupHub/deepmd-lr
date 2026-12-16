@@ -39,7 +39,7 @@ Each name is `tests/test_<name>.py`.
 | `charge_head`, `charge_filter` | total-charge projection, masking, symmetries; the filter's zeros and gradients |
 | `born`, `eps_inf` | tensor derivatives, sum rules, field forces, screening |
 | `neutrality_loss`, `born_loss` | the `ener_lr` terms: values, schedules, gradients, `dp train` |
-| `hessian` | Hessians against finite differences, the long-range chain rule, the row loss, `dp train` with a pseudo-head |
+| `hessian` | Hessians against finite differences, the long-range chain rule, the row loss, the step pass by pass (joint gradient, each pass freed, flat peak), `dp train` with a pseudo-head |
 | `bridging`, `bridging_gpu` | DeePMD-kit's bridging in a `dp_lr` model, the charge shield, forces and Born tensors, every evaluation route, `.pt2` exports |
 | `dpa4c_blocks` | a DPA4C of several blocks: reach, forces, Hessian, partitions, the compression refusal |
 | `multipole_term`, `multipole_model`, `moment_table` | multipole energies against references, covariance, forces, Born tensors, the compressed moments |
