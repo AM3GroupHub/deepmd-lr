@@ -73,6 +73,14 @@ computes them (:mod:`deepmd_lr.hessian`) only when this loss asks it to, and
 only as a ``same_as`` pseudo-head of the main branch, whose data are the
 Hessian-labelled systems: then no other system loads a ``(3N)^2`` label or
 pays for rows. Elsewhere the model refuses at the first step.
+
+The model reports the passes that build the rows, not the rows. In a
+training step this loss differentiates the term into the weights itself, one
+pass at a time, each pass dropped before the next is built, and adds it to
+the returned loss without a graph; the trainer's backward then takes the
+other terms. Only one pass's second-order graph is alive at a time, so the
+memory does not grow with ``hessian_rows``, and the gradient is the same to
+round-off. In evaluation the loss only measures the rows.
 """
 
 from __future__ import annotations
@@ -94,10 +102,10 @@ SHIFT_KEY = "charge_projection_shift"
 #: ``(nf, nloc, 3, 3)`` and ``(nf, nloc * 9)``.
 BORN_KEY = "born_charge"
 
-#: The Hessian rows the model reports, ``(nf, k, 3 nloc)``, which rows they
-#: are, ``(k,)``, and the label they are compared with, ``(nf, (3 nloc)^2)``.
+#: The Hessian rows the model reports, as the passes that build them
+#: (:class:`deepmd_lr.hessian.RowPasses`), and the label they are compared
+#: with, ``(nf, (3 nloc)^2)``.
 ROWS_KEY = "hessian_rows"
-ROW_INDEX_KEY = "hessian_row_index"
 HESSIAN_KEY = "hessian"
 
 #: Rows per step when ``hessian_rows`` is not given.
@@ -246,22 +254,35 @@ class LongRangeEnergyLoss(EnergyLoss):
                 raise ValueError(
                     f"loss '{LOSS_TYPE}' with a Hessian prefactor needs a 'dp_lr' "
                     f"model that reports `{ROWS_KEY}`: this one does not. The "
-                    "rows are computed in training only, when this loss sets "
-                    "the model's `hessian_rows`"
+                    "model reports them only when this loss sets its "
+                    "`hessian_rows`"
                 )
-            rows = model_dict[ROWS_KEY]
-            index = model_dict[ROW_INDEX_KEY]
-            xp = array_api_compat.array_namespace(rows)
-            nf, n_dof = rows.shape[0], rows.shape[-1]
-            found = label_dict[f"find_{HESSIAN_KEY}"]
-            label = xp.reshape(label_dict[HESSIAN_KEY], (nf, n_dof, n_dof))
-            diff = xp.astype(rows - xp.take(label, index, axis=1), loss.dtype)
-            pref = scheduled(self.start_pref_h, self.limit_pref_h)
-            l2, l1 = xp.mean(diff * diff), xp.mean(xp.abs(diff))
+            import torch
+
+            from deepmd_lr.hessian import supervise_by_pass
+
+            passes = model_dict[ROWS_KEY]
+            found = float(label_dict[f"find_{HESSIAN_KEY}"])
             # "row": the sum over each row's 3N elements instead of their mean.
             # The errors reported below stay per element either way.
-            per_row = n_dof if self.hessian_norm == "row" else 1
-            loss = loss + found * pref * per_row * (l1 if absolute else l2)
+            per_row = passes.shape[1] if self.hessian_norm == "row" else 1
+            weight = found * scheduled(self.start_pref_h, self.limit_pref_h) * per_row
+            if found:
+                # In training the term goes into the weights here, pass by
+                # pass, and joins the loss without a graph; in evaluation the
+                # rows are only measured.
+                l2, l1 = supervise_by_pass(
+                    passes,
+                    label_dict[HESSIAN_KEY],
+                    weight if passes.model.training else 0.0,
+                    absolute=absolute,
+                    dtype=loss.dtype,
+                )
+            else:
+                # No label: no rows are computed.
+                l2 = l1 = torch.zeros((), dtype=loss.dtype, device=passes.rows.device)
+            xp = array_api_compat.array_namespace(l2)
+            loss = loss + weight * (l1 if absolute else l2)
             more_loss["rmse_h"] = self.display_if_exist(xp.sqrt(l2), found)
             if mae or absolute:
                 more_loss["mae_h"] = self.display_if_exist(l1, found)

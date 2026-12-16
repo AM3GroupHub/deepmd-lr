@@ -34,6 +34,11 @@ asked for at most a second derivative throughout, except for
 :class:`_Third`'s ``J_xx[a, b] c``: it reaches the loss gradient (never the
 Hessian itself) and is a central difference, fourth order, of
 :class:`_Mixed`'s exact second derivatives along ``b``.
+
+A Hessian loss takes its rows one pass at a time (:class:`RowPasses`,
+:func:`supervise_by_pass`): each pass's share of the loss goes into the
+weights as soon as the pass is built, and the pass is dropped before the next
+one, so only one pass's second-order graph is alive at a time.
 """
 
 import contextlib
@@ -51,11 +56,14 @@ import torch
 
 __all__ = [
     "LongRangeHessian",
+    "RowPasses",
     "full_hessian",
     "hessian_rows",
     "long_range_energy",
     "sample_rows",
+    "supervise_by_pass",
     "total_energy",
+    "weights_only",
 ]
 
 #: The step of the central difference for the one third-order coefficient,
@@ -163,6 +171,33 @@ def _third(lr: LongRangeHessian, x, c, a, b) -> torch.Tensor:
 # The operators: each one's backward is built from the others.
 # --------------------------------------------------------------------------
 
+#: Set by :func:`weights_only`.
+_WEIGHTS_ONLY = False
+
+
+@contextlib.contextmanager
+def weights_only() -> Iterator[None]:
+    """A backward into the weights alone: for the block, the operators leave
+    out their gradient in the positions.
+
+    Autograd gives a custom function the same ``needs_input_grad`` whatever
+    the backward asks for, so a backward restricted to the weights would still
+    have every operator compute that gradient, another nvalchemiops call or
+    two, and the engine drop it. Valid where the positions are the leaf
+    itself, as in :class:`RowPasses`: their gradient reaches nothing else.
+    """
+    global _WEIGHTS_ONLY
+    saved, _WEIGHTS_ONLY = _WEIGHTS_ONLY, True
+    try:
+        yield
+    finally:
+        _WEIGHTS_ONLY = saved
+
+
+def _wants_positions(ctx: Any) -> bool:
+    """Whether an operator's backward computes its gradient in ``x``."""
+    return ctx.needs_input_grad[0] and not _WEIGHTS_ONLY
+
 
 class _Energy(torch.autograd.Function):
     """``E(x, q)``; its gradients are ``½ d/dx (qᵀ J q)`` and ``J q``."""
@@ -178,7 +213,7 @@ class _Energy(torch.autograd.Function):
         x, q = ctx.saved_tensors
         lr = ctx.lr
         gx = gq = None
-        if ctx.needs_input_grad[0]:
+        if _wants_positions(ctx):
             gx = g * 0.5 * _BilinearForce.apply(x, q, q, lr, True)
         if ctx.needs_input_grad[1]:
             gq = g * _Potential.apply(x, q, lr)
@@ -199,7 +234,7 @@ class _Potential(torch.autograd.Function):
         x, c = ctx.saved_tensors
         lr = ctx.lr
         gx = gc = None
-        if ctx.needs_input_grad[0]:
+        if _wants_positions(ctx):
             gx = _BilinearForce.apply(x, g, c, lr, False)
         if ctx.needs_input_grad[1]:
             gc = _Potential.apply(x, g, lr)
@@ -221,7 +256,7 @@ class _BilinearForce(torch.autograd.Function):
         x, c, d = ctx.saved_tensors
         lr, same = ctx.lr, ctx.same
         gx = gc = gd = None
-        if ctx.needs_input_grad[0]:
+        if _wants_positions(ctx):
             gx = _Curvature.apply(x, c, d, a, lr, same)
         if same:
             # One tensor in both places: autograd adds the two, computed once.
@@ -249,7 +284,7 @@ class _Mixed(torch.autograd.Function):
         x, c, a = ctx.saved_tensors
         lr = ctx.lr
         gx = gc = None
-        if ctx.needs_input_grad[0]:
+        if _wants_positions(ctx):
             gx = _Curvature.apply(x, g, c, a, lr, False)
         if ctx.needs_input_grad[1]:
             gc = _Mixed.apply(x, g, a, lr)
@@ -494,6 +529,103 @@ def _repeated(t: torch.Tensor | None, k: int) -> torch.Tensor | None:
     return t.repeat(k, *([1] * (t.ndim - 1)))
 
 
+class RowPasses:
+    """Rows ``rows`` of every frame's Hessian, in eV/A^2, one pass at a time.
+
+    Row ``r`` is ``d/dx (dE/dx_r)``, and a row index (atom-major,
+    ``3 i + axis``) is the same in every frame. The batch is evaluated as
+    ``c`` copies, once, and its first derivative kept; pass ``p``
+    differentiates copy ``j``'s gradient along its own row ``rows[p c + j]``,
+    so one second backward gives ``c`` rows -- one pass through the network
+    and one call of each long-range operator, instead of one per row.
+    ``rows_per_pass`` is ``c``, by default as many copies as fit in
+    :data:`ATOMS_PER_PASS` atoms.
+
+    Nothing is computed before the first pass is taken (:meth:`take`), so a
+    batch whose label is missing costs nothing. :meth:`all` gives every row
+    at once; a loss takes them pass by pass instead
+    (:func:`supervise_by_pass`).
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        coord: torch.Tensor,
+        atype: torch.Tensor,
+        box: torch.Tensor | None,
+        rows: torch.Tensor,
+        *,
+        charge_spin: torch.Tensor | None = None,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        rows_per_pass: int | None = None,
+    ) -> None:
+        check_ready(model)
+        nf, nloc = atype.shape[0], atype.shape[1]
+        copies = rows_per_pass or max(1, ATOMS_PER_PASS // (nf * nloc))
+        self.model = model
+        self.rows = rows
+        self.copies = min(copies, rows.shape[0])
+        #: ``(nf, 3 nloc)``: the frames, and the length of a row.
+        self.shape = (nf, 3 * nloc)
+        coord = coord.detach().reshape(nf, nloc, 3)
+        self._inputs = (coord, atype, box, charge_spin, fparam, aparam)
+        self._x: torch.Tensor | None = None
+        self._gradient: torch.Tensor | None = None
+
+    def __len__(self) -> int:
+        """The number of passes."""
+        return -(-self.rows.shape[0] // self.copies)
+
+    def index(self, p: int) -> torch.Tensor:
+        """The rows pass ``p`` takes."""
+        return self.rows[p * self.copies : (p + 1) * self.copies]
+
+    def _first_derivative(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The copies' positions, a leaf, and the energy's gradient in them,
+        ``(c, nf, 3 nloc)`` with its graph. Computed once, until released."""
+        if self._gradient is None:
+            coord, *rest = self._inputs
+            x = _repeated(coord, self.copies).requires_grad_(True)
+            with torch.enable_grad(), kernels_off():
+                energy = total_energy(
+                    self.model, x, *(_repeated(t, self.copies) for t in rest)
+                )
+                (gradient,) = torch.autograd.grad(energy, x, create_graph=True)
+            self._x = x
+            self._gradient = gradient.reshape(self.copies, *self.shape)
+        return self._x, self._gradient
+
+    def take(self, p: int, create_graph: bool = False) -> torch.Tensor:
+        """Pass ``p``'s rows, ``(nf, n, 3 nloc)`` for its ``n`` indices
+        (:meth:`index`); ``create_graph`` keeps their graph, for a loss on
+        them to reach the weights."""
+        x, gradient = self._first_derivative()
+        chunk = self.index(p)
+        n, nf = chunk.shape[0], self.shape[0]
+        with torch.enable_grad(), kernels_off():
+            # Copy j, frame f: its own row r_j; copies past the chunk idle.
+            picked = gradient[:n].gather(2, chunk.reshape(n, 1, 1).expand(n, nf, 1))
+            (row,) = torch.autograd.grad(
+                picked.sum(), x, create_graph=create_graph, retain_graph=True
+            )
+        return row.reshape(self.copies, *self.shape)[:n].transpose(0, 1)
+
+    def release(self) -> None:
+        """Drop the first derivative and its graph; a later pass rebuilds it."""
+        self._x = self._gradient = None
+
+    def all(self, create_graph: bool = False) -> torch.Tensor:
+        """Every row, ``(nf, k, 3 nloc)``; with ``create_graph`` the graphs of
+        all passes stay alive until a backward through them."""
+        try:
+            return torch.cat(
+                [self.take(p, create_graph) for p in range(len(self))], dim=1
+            )
+        finally:
+            self.release()
+
+
 def hessian_rows(
     model: Any,
     coord: torch.Tensor,
@@ -507,47 +639,76 @@ def hessian_rows(
     create_graph: bool = False,
     rows_per_pass: int | None = None,
 ) -> torch.Tensor:
-    """Rows ``rows`` of every frame's Hessian, ``(nf, k, 3 nloc)`` in eV/A^2.
+    """Rows ``rows`` of every frame's Hessian, ``(nf, k, 3 nloc)`` in eV/A^2,
+    all at once (:class:`RowPasses` says how). ``create_graph`` keeps the
+    graph so that a loss on the rows reaches the weights."""
+    return RowPasses(
+        model,
+        coord,
+        atype,
+        box,
+        rows,
+        charge_spin=charge_spin,
+        fparam=fparam,
+        aparam=aparam,
+        rows_per_pass=rows_per_pass,
+    ).all(create_graph)
 
-    Row ``r`` is ``d/dx (dE/dx_r)``, and a row index (atom-major,
-    ``3 i + axis``) is the same in every frame. The rows are taken several at
-    a time: the batch is evaluated as ``c`` copies, once, and copy ``j``'s
-    gradient differentiated along its own row, so one second backward gives
-    ``c`` rows -- one pass through the network and one call of each
-    long-range operator, instead of one per row -- and the next ``c`` rows
-    reuse the same first derivative. ``rows_per_pass`` is ``c``, by default
-    as many copies as fit in :data:`ATOMS_PER_PASS` atoms. ``create_graph``
-    keeps the graph so that a loss on the rows reaches the weights.
+
+def supervise_by_pass(
+    passes: RowPasses,
+    label: torch.Tensor,
+    weight: float,
+    *,
+    absolute: bool = False,
+    dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The mean squared and absolute errors of ``passes`` against ``label``,
+    every frame's whole Hessian: per element, without a graph.
+
+    A nonzero ``weight`` also sends ``weight`` times the mean (``absolute``:
+    of the absolute errors) into the weights' ``.grad``, pass by pass: each
+    pass's share as soon as the pass is built, nothing of the pass kept. Only
+    one pass's second-order graph is then alive at a time, where a loss on
+    :meth:`RowPasses.all` keeps every pass's until its backward; the gradient
+    is the same to round-off. ``dtype`` is the loss's, for the errors.
     """
-    check_ready(model)
-    nf, nloc = atype.shape[0], atype.shape[1]
-    k = rows.shape[0]
-    copies = rows_per_pass or max(1, ATOMS_PER_PASS // (nf * nloc))
-    copies = min(copies, k)
-    x = _repeated(coord.detach().reshape(nf, nloc, 3), copies).requires_grad_(True)
-    out = []
-    with torch.enable_grad(), kernels_off():
-        energy = total_energy(
-            model,
-            x,
-            _repeated(atype, copies),
-            _repeated(box, copies),
-            _repeated(charge_spin, copies),
-            _repeated(fparam, copies),
-            _repeated(aparam, copies),
-        )
-        (gradient,) = torch.autograd.grad(energy, x, create_graph=True)
-        gradient = gradient.reshape(copies, nf, 3 * nloc)
-        for start in range(0, k, copies):
-            chunk = rows[start : start + copies]
-            n = chunk.shape[0]
-            # Copy j, frame f: its own row r_j; copies past the chunk idle.
-            picked = gradient[:n].gather(2, chunk.reshape(n, 1, 1).expand(n, nf, 1))
-            (row,) = torch.autograd.grad(
-                picked.sum(), x, create_graph=create_graph, retain_graph=True
-            )
-            out.append(row.reshape(copies, nf, 3 * nloc)[:n].transpose(0, 1))
-    return torch.cat(out, dim=1)
+    nf, n_dof = passes.shape
+    # The mean's divisor is known before any row is: each share carries its
+    # final weight.
+    count = nf * passes.rows.shape[0] * n_dof
+    scale = weight / count
+    label = label.reshape(nf, n_dof, n_dof)
+    weights = [w for w in passes.model.parameters() if w.requires_grad]
+    squares = absolutes = 0.0
+    last = len(passes) - 1
+    try:
+        with torch.enable_grad():
+            # An index, not an iterator over the passes: `enumerate` or `zip`
+            # hold an item until they have fetched the next, which would keep
+            # the previous pass's graph alive while the next one is built.
+            for p in range(len(passes)):
+                error = passes.take(p, create_graph=bool(scale))
+                error = error - label[:, passes.index(p)]
+                if dtype is not None:
+                    error = error.to(dtype)
+                square, magnitude = (error * error).sum(), error.abs().sum()
+                if scale:
+                    share = scale * (magnitude if absolute else square)
+                    with weights_only():
+                        # The first derivative's graph stays for the next
+                        # pass; the last pass frees it as it goes. It is the
+                        # passes' own: the model's forward graph, which the
+                        # trainer's backward takes next, shares no node with
+                        # it but the weights.
+                        share.backward(inputs=weights, retain_graph=p < last)
+                    del share
+                squares = squares + square.detach()
+                absolutes = absolutes + magnitude.detach()
+                del error, square, magnitude
+    finally:
+        passes.release()
+    return squares / count, absolutes / count
 
 
 def full_hessian(
