@@ -36,7 +36,7 @@ Hessian itself) and is a central difference, fourth order, of
 :class:`_Mixed`'s exact second derivatives along ``b``.
 
 A Hessian loss takes its rows one pass at a time (:class:`RowPasses`,
-:func:`backward_by_pass`): each pass's share of the loss goes into the
+:func:`supervise_by_pass`): each pass's share of the loss goes into the
 weights as soon as the pass is built, and the pass is dropped before the next
 one, so only one pass's second-order graph is alive at a time.
 """
@@ -57,11 +57,11 @@ import torch
 __all__ = [
     "LongRangeHessian",
     "RowPasses",
-    "backward_by_pass",
     "full_hessian",
     "hessian_rows",
     "long_range_energy",
     "sample_rows",
+    "supervise_by_pass",
     "total_energy",
     "weights_only",
 ]
@@ -543,8 +543,8 @@ class RowPasses:
 
     Nothing is computed before the first pass is taken (:meth:`take`), so a
     batch whose label is missing costs nothing. :meth:`all` gives every row
-    at once; a training step supervises them pass by pass instead
-    (:func:`backward_by_pass`).
+    at once; a loss takes them pass by pass instead
+    (:func:`supervise_by_pass`).
     """
 
     def __init__(
@@ -655,26 +655,30 @@ def hessian_rows(
     ).all(create_graph)
 
 
-def backward_by_pass(
+def supervise_by_pass(
     passes: RowPasses,
     label: torch.Tensor,
-    scale: float,
+    weight: float,
     *,
     absolute: bool = False,
     dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Supervise ``passes`` against ``label``, ``(nf, 3 nloc, 3 nloc)``, pass
-    by pass, and return the summed squared and absolute errors of all rows,
-    without a graph.
+    """The mean squared and absolute errors of ``passes`` against ``label``,
+    every frame's whole Hessian: per element, without a graph.
 
-    Each pass's share of the loss, ``scale`` times its rows' summed squared
-    errors (``absolute``: absolute errors), goes into the weights' ``.grad``
-    as soon as the pass is built, and nothing of the pass is kept: only one
-    pass's second-order graph is alive at a time, where a loss on
-    :meth:`RowPasses.all` keeps every pass's until its backward. The first
-    derivative they share is released after the last. The gradients add up to
-    the joint loss's, to round-off; ``dtype`` is the loss's, for the errors.
+    A nonzero ``weight`` also sends ``weight`` times the mean (``absolute``:
+    of the absolute errors) into the weights' ``.grad``, pass by pass: each
+    pass's share as soon as the pass is built, nothing of the pass kept. Only
+    one pass's second-order graph is then alive at a time, where a loss on
+    :meth:`RowPasses.all` keeps every pass's until its backward; the gradient
+    is the same to round-off. ``dtype`` is the loss's, for the errors.
     """
+    nf, n_dof = passes.shape
+    # The mean's divisor is known before any row is: each share carries its
+    # final weight.
+    count = nf * passes.rows.shape[0] * n_dof
+    scale = weight / count
+    label = label.reshape(nf, n_dof, n_dof)
     weights = [w for w in passes.model.parameters() if w.requires_grad]
     squares = absolutes = 0.0
     last = len(passes) - 1
@@ -704,7 +708,7 @@ def backward_by_pass(
                 del error, square, magnitude
     finally:
         passes.release()
-    return squares, absolutes
+    return squares / count, absolutes / count
 
 
 def full_hessian(

@@ -74,12 +74,13 @@ only as a ``same_as`` pseudo-head of the main branch, whose data are the
 Hessian-labelled systems: then no other system loads a ``(3N)^2`` label or
 pays for rows. Elsewhere the model refuses at the first step.
 
-In a training step this loss differentiates the term into the weights itself,
-one pass of rows at a time, each pass dropped before the next is built, and
-adds it to the returned loss without a graph; the trainer's backward then
-takes the other terms. Only one pass's second-order graph is alive at a time,
-so the memory no longer grows with ``hessian_rows``, and the gradient is the
-same to round-off.
+The model reports the passes that build the rows, not the rows. In a
+training step this loss differentiates the term into the weights itself, one
+pass at a time, each pass dropped before the next is built, and adds it to
+the returned loss without a graph; the trainer's backward then takes the
+other terms. Only one pass's second-order graph is alive at a time, so the
+memory does not grow with ``hessian_rows``, and the gradient is the same to
+round-off. In evaluation the loss only measures the rows.
 """
 
 from __future__ import annotations
@@ -101,10 +102,10 @@ SHIFT_KEY = "charge_projection_shift"
 #: ``(nf, nloc, 3, 3)`` and ``(nf, nloc * 9)``.
 BORN_KEY = "born_charge"
 
-#: The Hessian rows the model reports, ``(nf, k, 3 nloc)``, which rows they
-#: are, ``(k,)``, and the label they are compared with, ``(nf, (3 nloc)^2)``.
+#: The Hessian rows the model reports, as the passes that build them
+#: (:class:`deepmd_lr.hessian.RowPasses`), and the label they are compared
+#: with, ``(nf, (3 nloc)^2)``.
 ROWS_KEY = "hessian_rows"
-ROW_INDEX_KEY = "hessian_row_index"
 HESSIAN_KEY = "hessian"
 
 #: Rows per step when ``hessian_rows`` is not given.
@@ -253,33 +254,35 @@ class LongRangeEnergyLoss(EnergyLoss):
                 raise ValueError(
                     f"loss '{LOSS_TYPE}' with a Hessian prefactor needs a 'dp_lr' "
                     f"model that reports `{ROWS_KEY}`: this one does not. The "
-                    "rows are computed in training only, when this loss sets "
-                    "the model's `hessian_rows`"
+                    "model reports them only when this loss sets its "
+                    "`hessian_rows`"
                 )
-            from deepmd_lr.hessian import RowPasses
+            import torch
 
-            rows = model_dict[ROWS_KEY]
-            found = label_dict[f"find_{HESSIAN_KEY}"]
-            pref = scheduled(self.start_pref_h, self.limit_pref_h)
+            from deepmd_lr.hessian import supervise_by_pass
+
+            passes = model_dict[ROWS_KEY]
+            found = float(label_dict[f"find_{HESSIAN_KEY}"])
             # "row": the sum over each row's 3N elements instead of their mean.
             # The errors reported below stay per element either way.
-            n_dof = rows.shape[-1]
-            per_row = n_dof if self.hessian_norm == "row" else 1
-            if isinstance(rows, RowPasses):
-                # A training step: the term goes into the weights here, pass by
-                # pass, and joins the loss without a graph.
-                l2, l1 = self._hessian_by_pass(
-                    rows, label_dict[HESSIAN_KEY], found, pref * per_row, loss.dtype
+            per_row = passes.shape[1] if self.hessian_norm == "row" else 1
+            weight = found * scheduled(self.start_pref_h, self.limit_pref_h) * per_row
+            if found:
+                # In training the term goes into the weights here, pass by
+                # pass, and joins the loss without a graph; in evaluation the
+                # rows are only measured.
+                l2, l1 = supervise_by_pass(
+                    passes,
+                    label_dict[HESSIAN_KEY],
+                    weight if passes.model.training else 0.0,
+                    absolute=absolute,
+                    dtype=loss.dtype,
                 )
-                xp = array_api_compat.array_namespace(l2)
             else:
-                index = model_dict[ROW_INDEX_KEY]
-                xp = array_api_compat.array_namespace(rows)
-                nf = rows.shape[0]
-                label = xp.reshape(label_dict[HESSIAN_KEY], (nf, n_dof, n_dof))
-                diff = xp.astype(rows - xp.take(label, index, axis=1), loss.dtype)
-                l2, l1 = xp.mean(diff * diff), xp.mean(xp.abs(diff))
-            loss = loss + found * pref * per_row * (l1 if absolute else l2)
+                # No label: no rows are computed.
+                l2 = l1 = torch.zeros((), dtype=loss.dtype, device=passes.rows.device)
+            xp = array_api_compat.array_namespace(l2)
+            loss = loss + weight * (l1 if absolute else l2)
             more_loss["rmse_h"] = self.display_if_exist(xp.sqrt(l2), found)
             if mae or absolute:
                 more_loss["mae_h"] = self.display_if_exist(l1, found)
@@ -288,35 +291,6 @@ class LongRangeEnergyLoss(EnergyLoss):
         self.l2_l = loss
         self.l2_more = more_loss
         return loss, more_loss
-
-    def _hessian_by_pass(
-        self, passes: Any, label: Any, found: Any, pref: float, dtype: Any
-    ) -> tuple[Any, Any]:
-        """The Hessian term of a training step: ``pref`` times the mean error
-        of the rows, differentiated into the weights one pass at a time
-        (:func:`deepmd_lr.hessian.backward_by_pass`). Returns the mean squared
-        and absolute errors, without a graph."""
-        import torch
-
-        from deepmd_lr.hessian import backward_by_pass
-
-        nf, n_dof = passes.shape
-        # The mean's divisor is known before any row is, so each pass's share
-        # carries its final weight.
-        count = nf * passes.rows.shape[0] * n_dof
-        found = float(found)
-        if not found:
-            # No label: no rows are computed.
-            zero = torch.zeros((), dtype=dtype, device=passes.rows.device)
-            return zero, zero
-        squares, absolutes = backward_by_pass(
-            passes,
-            torch.reshape(label, (nf, n_dof, n_dof)),
-            found * pref / count,
-            absolute=self.loss_func == "mae",
-            dtype=dtype,
-        )
-        return squares / count, absolutes / count
 
     def serialize(self) -> dict:
         data = super().serialize()

@@ -15,12 +15,13 @@ What is pinned:
   is refused.
 - **The loss**: the row term, its label flag, every row giving the full
   Hessian's error, and ``dp train`` with a Hessian pseudo-head.
-- **The step, pass by pass**: the same loss and weight gradient as the joint
-  step, every pass released before the next is built, and a peak memory
-  that does not grow with the rows.
+- **The step, pass by pass**: the same loss and weight gradient as one
+  backward over every row, every pass released before the next is built,
+  and a peak memory that does not grow with the rows.
 """
 
 import copy
+import functools
 import json
 import os
 import weakref
@@ -290,7 +291,8 @@ class TestModel:
         model = pseudo_head(build().train(), 3)
         coord, atype, box = frame(n_mol=3, box=10.0)
         out = model(coord, atype, box=box)
-        passes, index = out["hessian_rows"], out["hessian_row_index"]
+        passes = out["hessian_rows"]
+        index = passes.rows
         assert isinstance(passes, RowPasses) and index.shape == (3,)
         rows = passes.all(create_graph=True)
         assert rows.shape == (1, 3, 27)
@@ -323,9 +325,8 @@ class TestModel:
         """A validation step reports its rows too, for the loss's display."""
         model = pseudo_head(build(), 3)
         coord, atype, box = frame(n_mol=3, box=10.0)
-        out = model(coord, atype, box=box)
-        assert out["hessian_rows"].shape == (1, 3, 27)
-        assert not out["hessian_rows"].requires_grad
+        rows = model(coord, atype, box=box)["hessian_rows"].all()
+        assert rows.shape == (1, 3, 27) and not rows.requires_grad
         assert "hessian_rows" not in build()(coord, atype, box=box)
 
     def test_seeded_rows_are_a_function_of_the_step(self):
@@ -352,11 +353,11 @@ class TestModel:
         try:
             for step in (0, 3):
                 set_step(step)
-                index = model(coord, atype, box=box)["hessian_row_index"]
+                index = model(coord, atype, box=box)["hessian_rows"].rows
                 assert index.tolist() == first[step]
             model.eval()
             for _ in range(2):
-                index = model(coord, atype, box=box)["hessian_row_index"]
+                index = model(coord, atype, box=box)["hessian_rows"].rows
                 assert index.tolist() == first[-1]
         finally:
             set_step(0)
@@ -462,7 +463,7 @@ class TestLoss:
         coord, atype, box, label = self.labelled(model)
         out = model(coord, atype, box=box)
         value, more = loss.call(1e-3, 9, out, label)
-        index = out["hessian_row_index"]
+        index = out["hessian_rows"].rows
         rows = model.hessian(coord, atype, box, rows=index)
         target = label["hessian"].reshape(2, 27, 27)[:, index]
         expected = float(((rows - target) ** 2).mean())
@@ -480,7 +481,7 @@ class TestLoss:
         row, more = hessian_loss(hessian_rows=4, hessian_norm="row").call(
             1e-3, 9, out, label
         )
-        index = out["hessian_row_index"]
+        index = out["hessian_rows"].rows
         rows = model.hessian(coord, atype, box, rows=index)
         target = label["hessian"].reshape(2, 27, 27)[:, index]
         expected = float(((rows - target) ** 2).sum(-1).mean())
@@ -502,6 +503,23 @@ class TestLoss:
         full = model.hessian(coord, atype, box)
         expected = float(((full - label["hessian"].reshape(2, 27, 27)) ** 2).mean())
         assert float(value) == pytest.approx(expected, rel=1e-10)
+
+    def test_an_evaluation_only_measures(self):
+        """In evaluation the loss is the same, and no weight gets a gradient
+        from it."""
+        model = pseudo_head(build().train(), 4)
+        model.hessian_row_seed = 3
+        loss = hessian_loss(hessian_rows=4)
+        coord, atype, box, label = self.labelled(model)
+        model.eval()
+        index = model(coord, atype, box=box)["hessian_rows"].rows
+        value, _ = loss.call(1e-3, 9, model(coord, atype, box=box), label)
+        assert all(p.grad is None for p in model.parameters())
+        rows = model.hessian(coord, atype, box, rows=index)
+        target = label["hessian"].reshape(2, 27, 27)[:, index]
+        assert float(value) == pytest.approx(
+            float(((rows - target) ** 2).mean()), rel=1e-12
+        )
 
     def test_a_frame_without_the_label_adds_nothing(self):
         model = pseudo_head(build().train(), 2)
@@ -527,12 +545,27 @@ class TestLoss:
 # --------------------------------------------------------------------------
 
 
-def joint(out):
-    """``out`` as the model reported it before: every row at once, with every
-    pass's graph alive until the loss's backward."""
-    out = dict(out)
-    out["hessian_rows"] = out["hessian_rows"].all(create_graph=True)
-    return out
+def joint_loss(loss, learning_rate, natoms, out, label):
+    """``loss.call`` as one backward over every row takes it: the other terms
+    by the loss itself, and the Hessian term on all rows at once, every
+    pass's graph alive until the backward."""
+    assert loss.start_pref_h == loss.limit_pref_h
+    plain = copy.copy(loss)
+    plain.has_h = False
+    value, more = plain.call(learning_rate, natoms, out, label)
+    passes = out["hessian_rows"]
+    nf, n = passes.shape
+    target = label["hessian"].reshape(nf, n, n)[:, passes.rows]
+    error = passes.all(create_graph=True) - target
+    l2, l1 = (error * error).mean(), error.abs().mean()
+    absolute = loss.loss_func == "mae"
+    per_row = n if loss.hessian_norm == "row" else 1
+    value = value + loss.limit_pref_h * per_row * (l1 if absolute else l2)
+    more["rmse_h"] = l2.sqrt()
+    if absolute:
+        more["mae_h"] = l1
+    more["rmse"] = value.sqrt()
+    return value, more
 
 
 class TestByPass:
@@ -552,9 +585,8 @@ class TestByPass:
         coord, atype, box, label = system
         model.zero_grad(set_to_none=True)
         out = model(coord, atype, box=box)
-        if not by_pass:
-            out = joint(out)
-        value, more = loss.call(1e-3, atype.shape[1], out, label)
+        call = loss.call if by_pass else functools.partial(joint_loss, loss)
+        value, more = call(1e-3, atype.shape[1], out, label)
         value.backward()
         grads = {
             name: p.grad.clone()
@@ -661,9 +693,9 @@ class TestByPass:
             base = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
             out = model(coord, atype, box=box)
-            if not by_pass:
-                out = joint(out)
-            value, _ = hessian_loss(hessian_rows=rows).call(1e-3, 48, out, label)
+            loss = hessian_loss(hessian_rows=rows)
+            call = loss.call if by_pass else functools.partial(joint_loss, loss)
+            value, _ = call(1e-3, 48, out, label)
             value.backward()
             del out, value
             torch.cuda.synchronize()
