@@ -319,6 +319,7 @@ class TestGuards:
             "envelope",
             "dipole",
             "quadrupole",
+            "polarizability",
         )
         assert every.dipole is None and every.quadrupole is None
         torch.testing.assert_close(every.projected, one)

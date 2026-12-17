@@ -450,6 +450,50 @@ def _long_range_args() -> Argument:
         "twice as fine as charges need. The other keys are the charge "
         "head's.",
     )
+    induced_dipole = Argument(
+        "induced_dipole",
+        [dict, None],
+        [
+            Argument(
+                "anisotropic",
+                bool,
+                optional=True,
+                default=True,
+                doc="A symmetric 3 x 3 polarizability: a number times the "
+                "identity plus the descriptor's `l = 2` channels mixed with "
+                "fitted coefficients. Needs a `dpa4` descriptor whose last "
+                "degree is at least 2, or a `dpa4c` one. False gives one "
+                "number per atom.",
+            ),
+            Argument(
+                "alpha_scale",
+                float,
+                optional=True,
+                default=0.01,
+                doc="What multiplies the head's output, in e angstrom^2/V; "
+                "fixed for the life of the model.",
+            ),
+            Argument(
+                "positive",
+                bool,
+                optional=True,
+                default=False,
+                doc="Square the scaled polarizability (`A A^T` for a tensor), "
+                "so that the induced energy cannot be positive.",
+            ),
+            *charge_fitting_args(),
+        ],
+        optional=True,
+        default=None,
+        doc="A head giving every atom a polarizability `alpha_i`, and with it "
+        "a dipole induced by the long-range field of the model's charges "
+        "(and dipoles and quadrupoles): `alpha_i E_i`, with the energy "
+        "`-1/2 E_i . alpha_i E_i`. A linear response, not self-consistent. "
+        "The induced dipoles enter the Born tensor. The field is an explicit "
+        "sum over k-vectors, for cells of training size; the MD engine, "
+        "compressed models and Hessians refuse it. The other keys are the "
+        "charge head's.",
+    )
     return Argument(
         LONG_RANGE_KEY,
         dict,
@@ -460,6 +504,7 @@ def _long_range_args() -> Argument:
             charge_shield,
             charge_head_only,
             multipole_net,
+            induced_dipole,
         ],
         optional=True,
         default=None,

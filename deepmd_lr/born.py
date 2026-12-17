@@ -162,6 +162,7 @@ def dipole_born_response(
     edge_mask: torch.Tensor,
     n_node: int,
     create_graph: bool = False,
+    coord: torch.Tensor | None = None,
 ) -> torch.Tensor:
     r"""What atomic dipoles add to the Born tensors, ``(N, 3, 3)``:
     :math:`\sum_j \partial\mu_{j\alpha} / \partial r_{i\beta}`.
@@ -186,19 +187,29 @@ def dipole_born_response(
     ``dipole`` holds the owned atoms on the flat node axis, attached to
     ``edge_vec``. Ghost rows need no padding: only the sum is differentiated;
     its response is scattered onto all ``n_node`` nodes.
+
+    Induced dipoles (:mod:`deepmd_lr.lr.induced`) also depend on the atoms
+    through the field's own geometry. ``coord`` is then the coordinate leaf
+    that field was summed from, ``n_node`` atoms in the node order, and its
+    gradient is added: the two together are the whole derivative, exact in a
+    periodic cell, and still sum to zero over the atoms.
     """
     src = edge_index[0].to(torch.int64)
     dst = edge_index[1].to(torch.int64)
     rows = []
     for axis in range(3):
-        (g,) = torch.autograd.grad(
+        leaves = [edge_vec] if coord is None else [edge_vec, coord]
+        g, *direct = torch.autograd.grad(
             dipole[:, axis].sum(),
-            edge_vec,
+            leaves,
             create_graph=create_graph,
             retain_graph=True,
         )
         g = g * edge_mask[:, None].to(g.dtype)
-        rows.append(segment_sum(g, src, n_node) - segment_sum(g, dst, n_node))
+        row = segment_sum(g, src, n_node) - segment_sum(g, dst, n_node)
+        if direct:
+            row = row + direct[0].reshape(n_node, 3).to(row.dtype)
+        rows.append(row)
     return torch.stack(rows, dim=1)
 
 
