@@ -10,6 +10,9 @@ What is pinned:
   energy stays.
 - **The Born tensor** gains the derivative of their sum, which sums to zero
   over the atoms.
+- **The MD engine is the serial model**: energy, forces, virial, induced
+  dipoles and Born tensors, on any number of partitions, with one merged
+  backward or separate ones.
 - **The plumbing**: the weights receive a gradient, serialization restores
   the head, and what is not supported is refused.
 """
@@ -367,19 +370,6 @@ class TestPlumbing:
         with pytest.raises(NotImplementedError, match="induced dipoles"):
             model.hessian(coord, atype, cell)
 
-    def test_the_md_engine_refuses_it(self):
-        from deepmd_lr.nvalchemi.driver import evaluate_partitioned
-
-        model = build("dpa4c", 0, anisotropic=False)
-        coord, atype, cell = frame(n_mol=2, box=10.0)
-        with pytest.raises(NotImplementedError, match="MD engine"):
-            evaluate_partitioned(
-                model,
-                coord[0].cpu().numpy(),
-                atype[0].cpu().numpy(),
-                cell[0].cpu().numpy(),
-            )
-
 
 def test_training_through_the_cli(tmp_path):
     """`dp train` on a model with induced dipoles: the schema takes the block,
@@ -422,3 +412,67 @@ def test_training_through_the_cli(tmp_path):
     (tmp_path / "input.json").write_text(json.dumps(cfg))
     dp_train("input.json", "--restart", "model.ckpt-2.pt", cwd=tmp_path)
     assert (tmp_path / "model.ckpt-3.pt").exists()
+
+
+class TestEngine:
+    @pytest.mark.parametrize(
+        "case",
+        [c for c in CASES if c[0] == "dpa4c"],
+        ids=lambda c: f"l{c[1]}-{'aniso' if c[2] else 'iso'}",
+    )
+    def test_partitions_are_the_serial_model(self, case):
+        from deepmd_lr.nvalchemi import evaluate_partitioned, to_numpy
+
+        model = build(case[0], case[1], anisotropic=case[2])
+        system = frame(n_mol=16, box=14.0)
+        coord, atype, cell = (t[0].detach().cpu().numpy() for t in system)
+        model.compute_born = True
+        serial = model(*system[:2], box=system[2])
+        model.compute_born = False
+        # The model's own explicit sum, on the term that takes dipoles: the
+        # field is then the serial model's, number for number.
+        term = model.long_range_energy_for(cell, [True] * 3, multipoles=True)
+        keys = ["force", "virial", "induced_dipole", "polarizability", "field"]
+        for n in (1, 2, 4):
+            for merged in (False, True):
+                out = to_numpy(
+                    evaluate_partitioned(
+                        model, coord, atype, cell, n_partitions=n,
+                        devices=[DEVICE] * n, compute_virial=True,
+                        compute_born=True, merge_backward=merged,
+                        long_range_energy=term,
+                    )
+                )  # fmt: skip
+                assert out["energy"] == pytest.approx(float(serial["energy"]), abs=1e-8)
+                for key in [*keys, "born_charge"]:
+                    reference = serial[key].detach().cpu().numpy()
+                    reference = reference.reshape(out[key].shape)
+                    assert np.abs(out[key] - reference).max() < 1e-8, (n, merged, key)
+
+    def test_a_term_without_dipoles_is_refused(self):
+        from deepmd_lr.nvalchemi import evaluate_partitioned
+
+        model = build("dpa4c", 0, anisotropic=False)
+        coord, atype, cell = (t[0].cpu().numpy() for t in frame(n_mol=2, box=10.0))
+        with pytest.raises(ValueError, match="multipoles=True"):
+            evaluate_partitioned(model, coord, atype, cell)
+
+    def test_the_evaluator_runs_it_on_the_mesh(self):
+        from deepmd_lr.nvalchemi import DistributedEvaluator
+
+        model = build("dpa4c", 2, anisotropic=True)
+        model.set_long_range(
+            {"method": "pme", "alpha": 0.4, "mesh_dimensions": [24] * 3}
+        )
+        coord, atype, cell = frame(n_mol=16, box=14.0)
+        serial = model(coord, atype, box=cell)
+        evaluator = DistributedEvaluator(
+            model, atype[0].cpu().numpy(), cell[0].cpu().numpy(),
+            devices=[DEVICE], memory_headroom=None,
+        )  # fmt: skip
+        energy, force = evaluator(coord[0])
+        # The serial field is the explicit sum, the engine's the mesh's.
+        assert energy == pytest.approx(float(serial["energy"]), abs=1e-4)
+        assert float((force - serial["force"][0].detach()).abs().max()) < 1e-4
+        induced = torch.as_tensor(evaluator.results["induced_dipole"], device=DEVICE)
+        assert float((induced - serial["induced_dipole"][0]).abs().max()) < 1e-5

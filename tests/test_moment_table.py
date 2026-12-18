@@ -8,7 +8,8 @@ What is pinned:
   condition rebuilds it.
 - **The Triton kernel is the torch route**, values and gradients.
 - **The compressed model is the uncompressed one**: energy, forces, charges,
-  moments and Born tensors, serial and partitioned, by either route.
+  moments and Born tensors, serial and partitioned, by either route; with
+  induced dipoles too.
 """
 
 import copy
@@ -25,6 +26,7 @@ from deepmd_lr.fitting.moment_table import MomentTable
 from deepmd_lr.kernels import moments as kernel
 
 from .test_dpa4 import evaluate, roughened
+from .test_induced_dipole import config as induced_config
 from .test_joint_model import DESCRIPTOR, frame
 from .test_multipole_model import TestBornTensor as _BornTensor
 from .test_multipole_model import config
@@ -40,9 +42,19 @@ CONDITION = (0.0, 1.0)
 
 
 def build(
-    lmax: int = 2, precision: str = "float64", *, type_map=("O", "H"), **descriptor
+    lmax: int = 2,
+    precision: str = "float64",
+    *,
+    type_map=("O", "H"),
+    anisotropic: bool | None = None,
+    **descriptor,
 ):
-    cfg = config(lmax)
+    """A multipole head of degree ``lmax``; with ``anisotropic`` set, also
+    induced dipoles (``lmax`` 0: those alone)."""
+    if anisotropic is None:
+        cfg = config(lmax)
+    else:
+        cfg = induced_config("dpa4c", lmax, anisotropic=anisotropic)
     cfg["type_map"] = list(type_map)
     cfg["descriptor"] = {
         **copy.deepcopy(DESCRIPTOR),
@@ -334,6 +346,34 @@ class TestCompressedModel:
         torch.testing.assert_close(after["force"], before["force"], atol=1e-4, rtol=0)
         torch.testing.assert_close(
             _BornTensor.born(model, *system), born, atol=1e-4, rtol=0
+        )
+
+    @pytest.mark.parametrize("triton", ["1", "0"])
+    @pytest.mark.parametrize(
+        ("lmax", "anisotropic"), [(0, False), (0, True), (2, True)]
+    )
+    def test_induced_dipoles_are_the_uncompressed_ones(
+        self, lmax, anisotropic, triton, monkeypatch
+    ):
+        monkeypatch.setenv("DP_LR_TRITON", triton)
+        model = build(lmax, "float32", anisotropic=anisotropic)
+        system = frame(n_mol=16, box=14.0)
+        before = evaluate(model, *system)
+        born = _BornTensor.born(model, *system)
+        model.enable_compression()
+        after = evaluate(model, *system)
+        assert (model._moment_table is not None) == (anisotropic or lmax > 0)
+        assert float(before["induced_dipole"].abs().max()) > 1e-3
+        keys = ["charge", "polarizability", "field", "induced_dipole"]
+        keys += ["dipole", "quadrupole"] * (lmax == 2)
+        for key in keys:
+            torch.testing.assert_close(after[key], before[key], atol=1e-5, rtol=1e-5)
+        assert float(after["energy"]) == pytest.approx(
+            float(before["energy"]), abs=5e-5
+        )
+        torch.testing.assert_close(after["force"], before["force"], atol=2e-4, rtol=0)
+        torch.testing.assert_close(
+            _BornTensor.born(model, *system), born, atol=2e-4, rtol=0
         )
 
     def test_partitions_are_the_serial_model(self):

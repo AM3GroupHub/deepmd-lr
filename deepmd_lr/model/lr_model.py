@@ -709,7 +709,12 @@ class LongRangeEnergyModel(EnergyModel):
         return max((int(head.lmax) for head in heads if head is not None), default=0)
 
     def long_range_energy_for(
-        self, cell: Any, pbc: Any, settings: dict[str, Any] | None = None
+        self,
+        cell: Any,
+        pbc: Any,
+        settings: dict[str, Any] | None = None,
+        *,
+        multipoles: bool | None = None,
     ) -> torch.nn.Module | None:
         """A long-range term built for one system; this model's own is left
         as it is.
@@ -725,6 +730,10 @@ class LongRangeEnergyModel(EnergyModel):
         were before any :meth:`adapt_long_range`. Adapting its current ones
         instead would leave one large cell's mesh behind for every smaller
         one after it: the rule never lowers a mesh.
+
+        ``multipoles`` asks for the term that takes dipoles, on its finer
+        mesh; by default when the model has a multipole head. The MD engine
+        asks for it for induced dipoles too, which it sums on the mesh.
         """
         if not self.has_long_range:
             if settings is not None:
@@ -736,7 +745,9 @@ class LongRangeEnergyModel(EnergyModel):
             base = self._reciprocal_base
         else:
             base = self.long_range_energy.serialize()
-        return system_term(base, cell, pbc, self.has_multipoles)
+        if multipoles is None:
+            multipoles = self.has_multipoles
+        return system_term(base, cell, pbc, multipoles)
 
     def adapt_long_range(self, cell: Any, pbc: Any) -> bool:
         """Install the term :meth:`long_range_energy_for` builds for this
@@ -1381,9 +1392,27 @@ class LongRangeEnergyModel(EnergyModel):
         """Atomic polarizabilities ``(nf, nloc)``, or ``(nf, nloc, 3, 3)`` for
         an anisotropic head, weighted as the charges are (mask and
         short-contact envelope); None without induced dipoles."""
-        head = self.induced_fitting
-        if head is None:
+        if self.induced_fitting is None:
             return None
+        alpha = self.raw_polarizability(features, equivariant, atype.reshape(-1))
+        nf, nloc = atype.shape[0], atype.shape[1]
+        alpha = alpha.reshape(nf, nloc, *alpha.shape[1:])
+        if weight is not None:
+            alpha = alpha * weight.to(alpha.dtype).reshape(
+                nf, nloc, *([1] * (alpha.dim() - 2))
+            )
+        return alpha
+
+    def raw_polarizability(
+        self,
+        features: torch.Tensor,
+        equivariant: torch.Tensor | None,
+        atype_flat: torch.Tensor,
+    ) -> torch.Tensor:
+        """The induced-dipole head's polarizabilities ``(N,)``, or ``(N, 3,
+        3)`` for an anisotropic head, on the flat node axis, before the mask
+        and the envelope weigh them."""
+        head = self.induced_fitting
         tensors = None
         if head.anisotropic:
             if equivariant is None:
@@ -1393,17 +1422,10 @@ class LongRangeEnergyModel(EnergyModel):
                     "capture carries; this evaluation took a path without it"
                 )
             _, tensors = cartesian_features(backbone(self).descriptor, equivariant, 2)
-        coefficient = head.call_graph(features, atype.reshape(-1))[head.var_name]
-        alpha = polarizability_from(
+        coefficient = head.call_graph(features, atype_flat)[head.var_name]
+        return polarizability_from(
             coefficient, tensors, head.alpha_scale, head.positive
         )
-        nf, nloc = atype.shape[0], atype.shape[1]
-        alpha = alpha.reshape(nf, nloc, *alpha.shape[1:])
-        if weight is not None:
-            alpha = alpha * weight.to(alpha.dtype).reshape(
-                nf, nloc, *([1] * (alpha.dim() - 2))
-            )
-        return alpha
 
     def _moments(
         self,
@@ -1602,11 +1624,6 @@ class LongRangeEnergyModel(EnergyModel):
         )
         field = induced = None
         if self.has_induced:
-            if _is_compressed(self):
-                raise NotImplementedError(
-                    "induced dipoles are not supported on a compressed model "
-                    "yet; evaluate the uncompressed one"
-                )
             # The field of the moments the energy above was summed with, and
             # every atom's linear response to it (`deepmd_lr.lr.induced`).
             field = long_range_field(

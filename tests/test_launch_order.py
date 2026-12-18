@@ -120,18 +120,18 @@ class TestLaunchOrder:
         dE_dq = torch.as_tensor(rng.normal(size=len(coord)), device=DEVICE)
 
         class Item:
-            envelope = dipole = quadrupole = None
+            envelope = dipole = quadrupole = polarizability = None
 
             def __init__(self, part):
                 self.part = part
                 self.raw = torch.zeros(part.n_owned, dtype=torch.float32, device=DEVICE)
 
         sent = driver._sent_ahead(
-            run, [Item(part) for part in parts], dE_dq, None, (None, None)
+            run, [Item(part) for part in parts], dE_dq, None, (None, None, None)
         )
         for part, (weights, through, slopes) in zip(parts, sent, strict=True):
             assert weights.dtype == torch.float32
-            assert through is None and slopes == (None, None)
+            assert through is None and slopes == (None, None, None)
             np.testing.assert_allclose(
                 weights.cpu().numpy(), dE_dq.cpu().numpy()[part.owned], rtol=1e-6
             )

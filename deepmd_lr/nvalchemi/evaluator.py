@@ -415,7 +415,10 @@ class DistributedEvaluator:
         )
         if getattr(model, "has_long_range", False):
             self.long_range_energy = model.long_range_energy_for(
-                self.cell, self.pbc, long_range or None
+                self.cell,
+                self.pbc,
+                long_range or None,
+                multipoles=model.has_multipoles or model.has_induced,
             )
         elif long_range is not None:
             raise ValueError("long_range= needs a model with a long-range block")
