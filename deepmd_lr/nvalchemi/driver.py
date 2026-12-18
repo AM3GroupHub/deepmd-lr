@@ -60,6 +60,10 @@ from deepmd_lr.fitting.charge import (
     projection_shift,
     resolve_charge_spin,
 )
+from deepmd_lr.lr.multipole import (
+    IsolatedMultipoleEnergy,
+    MultipoleLongRangeEnergy,
+)
 from deepmd_lr.model.lr_model import (
     _is_compressed,
     _leading,
@@ -108,6 +112,9 @@ class _Launched(NamedTuple):
     #: excluded types; the envelope weighs them after the gather.
     dipole: torch.Tensor | None = None
     quadrupole: torch.Tensor | None = None
+    #: The owned atoms' polarizabilities ``(n_owned,)`` or ``(n_owned, 3,
+    #: 3)`` from an induced-dipole head, attached and masked like the moments.
+    polarizability: torch.Tensor | None = None
     #: With one merged backward: what the graph lower left when it skipped
     #: its own (``LongRangeEnergyModel._deferring_backward``) -- the owned
     #: atoms' energy, still attached, and the graph whose ``edge_vec`` is the
@@ -151,6 +158,9 @@ class _Run:
     #: beside the raw charges; None without a multipole head.
     dipole: torch.Tensor | None = None
     quadrupole: torch.Tensor | None = None
+    #: Every atom's polarizability, gathered likewise; None without induced
+    #: dipoles.
+    polarizability: torch.Tensor | None = None
 
     @property
     def n_atoms(self) -> int:
@@ -483,13 +493,6 @@ def evaluate_partitioned(
         -- the last is what :func:`_charge_response_force` backpropagates
         through each partition's charge head.
     """
-    if getattr(model, "has_induced", False):
-        raise NotImplementedError(
-            "induced dipoles are not supported by the MD engine yet: their "
-            "field is summed over explicit k-vectors on one device. Use "
-            "deepmd_lr.ase.LongRangeCalculator, which runs the model's own "
-            "forward."
-        )
     charge_filter = _validated(
         model, pbc, long_range_energy, charge_filter, compute_born
     )
@@ -535,6 +538,8 @@ def evaluate_partitioned(
             envelope=run.envelope,
             dipole=run.dipole,
             quadrupole=run.quadrupole,
+            polarizability=run.polarizability,
+            induced_born=compute_born,
         )
     )
     born_grads = None
@@ -544,21 +549,35 @@ def evaluate_partitioned(
         result["born_charge"], born_grads = _born_charges_partitioned(
             run, launched, result["charge"], eps_inf, result["charge_shift"]
         )
+        if run.polarizability is not None:
+            result["born_charge"] = result["born_charge"] + screening_factor(
+                eps_inf
+            ) * _induced_born(run, launched, result.pop("induced_born"))
     response = _charge_response_force(
         run,
         launched,
         result["dE_dq"],
         born_grads,
         result.get("dE_dw"),
-        (result.get("dE_dmu"), result.get("dE_dQ")),
+        (result.get("dE_dmu"), result.get("dE_dQ"), result.get("dE_dalpha")),
     )
     return _assembled(result, response, compute_virial, eps_inf, run.merged)
 
 
 def _validated(model, pbc, long_range_energy, charge_filter, compute_born):
     """The checked charge filter; a term whose boundary is not the system's,
-    and a filter with Born charges, are refused."""
+    a filter with Born charges, and induced dipoles on a term that takes no
+    dipoles are refused."""
     check_long_range_boundary(model, pbc, long_range_energy)
+    term = long_range_energy or getattr(model, "long_range_energy", None)
+    if getattr(model, "has_induced", False) and not isinstance(
+        term, (MultipoleLongRangeEnergy, IsolatedMultipoleEnergy)
+    ):
+        raise ValueError(
+            "induced dipoles need a long-range term that takes dipoles, for "
+            "their field: pass long_range_energy="
+            "model.long_range_energy_for(cell, pbc, multipoles=True)"
+        )
     charge_filter = check_charge_filter(charge_filter)
     if charge_filter is not None and compute_born:
         # The Born tensor differentiates the raw charges; the filter would
@@ -692,6 +711,7 @@ def _prepared(
         merged=merge_backward and long_range and not model.training,
         dipole=_moment_buffer(model, 1, n_atoms, (3,), dtype, home),
         quadrupole=_moment_buffer(model, 2, n_atoms, (3, 3), dtype, home),
+        polarizability=_polarizability_buffer(model, n_atoms, dtype, home),
     )
 
 
@@ -701,6 +721,16 @@ def _moment_buffer(model, degree: int, n_atoms: int, shape, dtype, device):
     head = getattr(model, "multipole_fitting", None)
     if head is None or head.lmax < degree:
         return None
+    return torch.zeros((n_atoms, *shape), dtype=dtype, device=device)
+
+
+def _polarizability_buffer(model, n_atoms: int, dtype, device):
+    """The zeroed sum of every atom's polarizability, or None for a model
+    without induced dipoles."""
+    head = getattr(model, "induced_fitting", None)
+    if head is None:
+        return None
+    shape = (3, 3) if head.anisotropic else ()
     return torch.zeros((n_atoms, *shape), dtype=dtype, device=device)
 
 
@@ -821,9 +851,13 @@ def _launch_one(run: _Run, part: Partition, device, found, charge_spin) -> _Laun
                 raw, envelope = partition_charges(
                     local, graph, node_type, part.n_owned, condition
                 )
-        dipole = quadrupole = None
+        dipole = quadrupole = polarizability = None
         if run.dipole is not None:
             dipole, quadrupole = _partition_moments(
+                local, captured, node_type, part.n_owned
+            )
+        if run.polarizability is not None:
+            polarizability = _partition_polarizability(
                 local, captured, node_type, part.n_owned
             )
         return _Launched(
@@ -837,6 +871,7 @@ def _launch_one(run: _Run, part: Partition, device, found, charge_spin) -> _Laun
             envelope,
             dipole,
             quadrupole,
+            polarizability,
             deferred or None,
         )
 
@@ -859,6 +894,26 @@ def _partition_moments(model, captured, node_type, n_owned: int):
     if quadrupole is not None:
         quadrupole = quadrupole * keep[:, None, None]
     return dipole, quadrupole
+
+
+def _partition_polarizability(model, captured, node_type, n_owned: int):
+    """The owned atoms' polarizabilities from the captured backbone, attached
+    to the partition's graph and zero on the types the charge head
+    excludes."""
+    if model._usable(captured) is None:
+        raise NotImplementedError(
+            "a model with induced dipoles needs the shared backbone capture, "
+            "but this partition's forward did not give one"
+        )
+    owned_type = node_type[:n_owned]
+    equivariant = captured.get("equivariant")
+    if equivariant is not None:
+        equivariant = equivariant[:n_owned]
+    alpha = model.raw_polarizability(
+        captured["features"][:n_owned], equivariant, owned_type
+    )
+    keep = charge_mask(model, owned_type[None])[0].to(alpha.dtype)
+    return alpha * keep.reshape(-1, *([1] * (alpha.dim() - 1)))
 
 
 def _gather(run: _Run, launched: list[_Launched]) -> None:
@@ -888,7 +943,11 @@ def _gather(run: _Run, launched: list[_Launched]) -> None:
             node_force = (
                 out["energy_derv_r"].reshape(part.n_node, 3).detach().to(home, dtype)
             )
-        moments = ((run.dipole, item.dipole), (run.quadrupole, item.quadrupole))
+        moments = (
+            (run.dipole, item.dipole),
+            (run.quadrupole, item.quadrupole),
+            (run.polarizability, item.polarizability),
+        )
         if part.is_whole_system:
             # Nodes are the atoms in order: the sums have one term each.
             run.atom_energy.copy_(per_atom)
@@ -944,7 +1003,7 @@ def _assembled(
     # after the Born tensor took the unscaled ones for its delta term.
     factor = screening_factor(eps_inf)
     if factor != 1.0:
-        for key in ("charge", "dipole", "quadrupole"):
+        for key in ("charge", "dipole", "quadrupole", "induced_dipole"):
             if key in result:
                 result[key] = result[key] * factor
     return result
@@ -1085,11 +1144,41 @@ def _born_charges_partitioned(
     return born * screening_factor(eps_inf), unweighted
 
 
+def _induced_born(
+    run: _Run, launched: list[_Launched], cotangents: list
+) -> torch.Tensor:
+    r"""What the induced dipoles add to the Born tensors, ``(N, 3, 3)``:
+    :math:`\sum_j \partial p_{j\alpha} / \partial r_{i\beta}`, unscreened.
+
+    For each direction :math:`\alpha`, :math:`\sum_j p_{j\alpha} = \sum_j
+    E_j \cdot \alpha_j e_\alpha` moves with the atoms through the field's
+    geometry and sources and through the polarizabilities.
+    :func:`_long_range_global` gives its derivatives with respect to the
+    coordinates and to every atom's charge, moments and polarizability; the
+    partitions back-propagate the latter, as for the charge-response force,
+    keeping their graphs for the passes after.
+    """
+    rows = []
+    for cot in cotangents:
+        response, _ = _charge_response_force(
+            run,
+            launched,
+            cot["charge"],
+            None,
+            cot.get("w"),
+            (cot.get("mu"), cot.get("Q"), cot["alpha"]),
+            final=False,
+        )
+        rows.append(cot["coord"] - response)
+    return torch.stack(rows, dim=1)
+
+
 def _sent_ahead(
     run: _Run, launched: list[_Launched], dE_dq, dE_dw, dE_dmoments: tuple
 ) -> list[tuple]:
     """Every partition's rows of the global derivatives on its own device:
-    ``(dE/dq, dE/dw or None, (dE/dmu, dE/dQ))`` of the atoms it owns.
+    ``(dE/dq, dE/dw or None, (dE/dmu, dE/dQ, dE/dalpha))`` of the atoms it
+    owns.
 
     All of them are queued here, before any partition's backward. A
     cross-device copy runs on the SOURCE device's stream, and the source is
@@ -1112,12 +1201,16 @@ def _sent_ahead(
             None
             if moment is None
             else slope[owned].to(device=moment.device, dtype=moment.dtype)
-            for moment, slope in zip(
-                (item.dipole, item.quadrupole), dE_dmoments, strict=True
-            )
+            for moment, slope in zip(_moments_of(item), dE_dmoments, strict=True)
         )
         sent.append((weights, through, slopes))
     return sent
+
+
+def _moments_of(item: _Launched) -> tuple:
+    """A partition's per-atom quantities besides the charges, in the order of
+    ``dE_dmoments``: dipoles, quadrupoles, polarizabilities."""
+    return item.dipole, item.quadrupole, item.polarizability
 
 
 def _charge_response_force(
@@ -1126,7 +1219,9 @@ def _charge_response_force(
     dE_dq,
     born_grads: list | None = None,
     dE_dw=None,
-    dE_dmoments: tuple = (None, None),
+    dE_dmoments: tuple = (None, None, None),
+    *,
+    final: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""The force (and virial) from charges shifting as atoms move.
 
@@ -1161,13 +1256,18 @@ def _charge_response_force(
     ``dE_dmoments`` are the energy's derivatives with respect to every atom's
     dipole and quadrupole, for a model with a multipole head: the moments
     move with the atoms as the charges do, and ``sum_j (dE/dmu_j . mu_j +
-    dE/dQ_j : Q_j)`` is back-propagated with them.
+    dE/dQ_j : Q_j)`` is back-propagated with them; with induced dipoles
+    the polarizabilities' ``dE/dalpha_j : alpha_j`` too.
+
+    ``final=False`` is a pass for another quantity's cotangents (the induced
+    dipoles' Born tensor): the graphs are kept for the passes after it, the
+    short-range energy of a merged backward is left out, and no virial is
+    taken.
     """
     home, dtype = run.home, run.dtype
     force = torch.zeros((run.n_atoms, 3), dtype=dtype, device=home)
-    virial = (
-        torch.zeros((3, 3), dtype=dtype, device=home) if run.compute_virial else None
-    )
+    with_virial = run.compute_virial and final
+    virial = torch.zeros((3, 3), dtype=dtype, device=home) if with_virial else None
     # What each backward needs from `home` first, then every backward, then
     # the transfers back, as in the forward pass.
     sent = _sent_ahead(run, launched, dE_dq, dE_dw, dE_dmoments)
@@ -1181,12 +1281,10 @@ def _charge_response_force(
             response = (raw * weights).sum()
             if item.envelope is not None:
                 response = response + (item.envelope * through).sum()
-            for moment, slope in zip(
-                (item.dipole, item.quadrupole), slopes, strict=True
-            ):
+            for moment, slope in zip(_moments_of(item), slopes, strict=True):
                 if moment is not None:
                     response = response + (moment * slope).sum()
-            targets = [node_coord] if eps is None else [node_coord, eps]
+            targets = [node_coord] if eps is None or not final else [node_coord, eps]
             if item.deferred is not None:
                 # The owned atoms' energy with it, as the lower reduced it
                 # (ghost rows left out, in its energy precision): the
@@ -1194,13 +1292,17 @@ def _charge_response_force(
                 # the lower's `edge_vec` leaf. The edge scatter then gives
                 # the force on every node and the virial.
                 deferred = item.deferred
-                total = deferred["energy"].sum() + response
-                (g_e,) = torch.autograd.grad(total, deferred["graph"].edge_vec)
+                total = response
+                if final:
+                    total = total + deferred["energy"].sum()
+                (g_e,) = torch.autograd.grad(
+                    total, deferred["graph"].edge_vec, retain_graph=not final
+                )
                 node_force, node_virial = scatter_edge_gradient(
                     g_e, deferred["graph"], deferred["n_cap"]
                 )
                 node_virial = node_virial.reshape(3, 3)
-                if item.dipole is not None or item.quadrupole is not None:
+                if any(moment is not None for moment in _moments_of(item)):
                     # Moments that are tensors turn with the atoms: the edge
                     # sum keeps the antisymmetric part that the strain of the
                     # direct term drops, and the two cancel in the virial,
@@ -1208,7 +1310,7 @@ def _charge_response_force(
                     node_virial = 0.5 * (node_virial + node_virial.T)
                 grads = (-node_force, -node_virial)
             elif cap is None:
-                grads = torch.autograd.grad(response, targets)
+                grads = torch.autograd.grad(response, targets, retain_graph=not final)
             else:
                 # Two stages: the captured features hang off the detached leaf
                 # `forward_common_lower_graph` created, which has no path back
@@ -1217,7 +1319,9 @@ def _charge_response_force(
                 # function of both; the leaves are numerically identical, so
                 # this is the exact chain rule.
                 # The reuse is of the charges' cotangent alone.
-                reuse = born_grads is not None and item.dipole is None
+                reuse = born_grads is not None and not any(
+                    moment is not None for moment in _moments_of(item)
+                )
                 g1 = born_grads[k] if reuse else None
                 if g1 is not None:
                     w_node = _on_nodes(weights.to(g1.dtype), part)
@@ -1225,7 +1329,9 @@ def _charge_response_force(
                 else:
                     (g_e,) = torch.autograd.grad(response, cap, retain_graph=True)
                 grads = torch.autograd.grad(
-                    (graph.edge_vec * g_e.detach()).sum(), targets
+                    (graph.edge_vec * g_e.detach()).sum(),
+                    targets,
+                    retain_graph=not final,
                 )
             gradients.append((part, grads[0], grads[1] if len(grads) > 1 else None))
 
@@ -1235,7 +1341,7 @@ def _charge_response_force(
             part.views(home, dtype)["ids"],
             -gradient.reshape(part.n_node, 3).detach().to(home, dtype),
         )
-        if run.compute_virial:
+        if with_virial:
             virial -= grad_eps.reshape(3, 3).detach().to(home, dtype)
     return force, virial
 
@@ -1256,6 +1362,8 @@ def _long_range_global(
     envelope=None,
     dipole=None,
     quadrupole=None,
+    polarizability=None,
+    induced_born: bool = False,
 ) -> dict:
     """The global half: project the charges, then evaluate the reciprocal sum.
 
@@ -1274,6 +1382,17 @@ def _long_range_global(
     head (None without one). They enter the sum weighted as the charges are,
     and ``dE_dmu`` and ``dE_dQ``, with respect to the unweighted ones, come
     back beside ``dE_dq``.
+
+    ``polarizability`` is every atom's from an induced-dipole head (None
+    without one), weighted as the charges are. The field is ``-dE/dmu`` on
+    the mesh, the induced dipoles ``p = alpha E`` and their energy
+    ``-1/2 E . alpha E`` joins the long-range one. Its derivatives need no
+    second derivative of the sum: at fixed ``p`` it changes as the cross
+    energy ``E(S + p) - E(S) - E(p)`` of the sources ``S`` and the induced
+    dipoles does, and through the polarizabilities as ``-1/2 E alpha E`` at
+    fixed ``E``. ``dE_dalpha`` comes back beside ``dE_dq``; with
+    ``induced_born`` also, per direction, the cotangents of the summed
+    induced dipole that :func:`_induced_born` needs.
     """
     n_atoms = coord.shape[0]
     coord_t = coord.detach().reshape(1, n_atoms, 3).clone().requires_grad_(True)
@@ -1326,6 +1445,15 @@ def _long_range_global(
             quadrupole_t = quadrupole.detach().reshape(1, n_atoms, 3, 3).clone()
             quadrupole_t.requires_grad_(True)
             moments["quadrupole"] = quadrupole_t * factor[..., None, None]
+    alpha_t = induced = None
+    if polarizability is not None:
+        alpha_t = polarizability.detach().reshape(1, n_atoms, *polarizability.shape[1:])
+        alpha_t = alpha_t.clone().requires_grad_(True)
+        factor = weight.to(dtype).reshape(1, n_atoms, *([1] * (alpha_t.dim() - 2)))
+        alpha = alpha_t * factor
+        if "dipole" not in moments:
+            # A model without a multipole head: the field is still -dE/dmu.
+            moments["dipole"] = coord_t.new_zeros(1, n_atoms, 3, requires_grad=True)
     atom_energy = term(coord_in, charge, cell_in, **moments)
     total = atom_energy.sum()
     leaves = {
@@ -1335,10 +1463,36 @@ def _long_range_global(
         "w": envelope_t,
         "mu": dipole_t,
         "Q": quadrupole_t,
+        "alpha": alpha_t,
     }
     leaves = {key: leaf for key, leaf in leaves.items() if leaf is not None}
+    differentiated = total
+    induced_cotangents = None
+    if alpha_t is not None:
+        (slope,) = torch.autograd.grad(total, moments["dipole"], retain_graph=True)
+        field = -slope.detach()
+        induced = _response(alpha.detach(), field)
+        response = -0.5 * (field * induced).sum(-1)
+        atom_energy = atom_energy + response.unsqueeze(-1).to(atom_energy.dtype)
+        total = atom_energy.sum()
+        # The gradient of E(S) + U: E(S + p) - E(p) at fixed p, and U's
+        # dependence through alpha at fixed E.
+        differentiated = (
+            _cross_energy(term, coord_in, charge, cell_in, moments, induced)
+            - 0.5 * (field * _response(alpha, field)).sum()
+        )
+        if induced_born:
+            induced_cotangents = _induced_born_cotangents(
+                term, coord_in, charge, cell_in, moments, alpha, field,
+                atom_energy=total - response.sum(),
+                leaves={k: v for k, v in leaves.items() if k != "eps"},
+            )  # fmt: skip
     grads = dict(
-        zip(leaves, torch.autograd.grad(total, list(leaves.values())), strict=True)
+        zip(
+            leaves,
+            torch.autograd.grad(differentiated, list(leaves.values())),
+            strict=True,
+        )
     )
 
     out = {
@@ -1361,4 +1515,56 @@ def _long_range_global(
         if key in grads:
             out[f"dE_d{key}"] = grads[key][0].detach()
             out[name] = moments[name][0].detach()
+    if alpha_t is not None:
+        out["dE_dalpha"] = grads["alpha"][0].detach()
+        out["induced_dipole"] = induced[0].detach()
+        out["polarizability"] = alpha[0].detach()
+        out["field"] = field[0]
+        if induced_cotangents is not None:
+            out["induced_born"] = induced_cotangents
     return out
+
+
+def _response(alpha: torch.Tensor, field: torch.Tensor) -> torch.Tensor:
+    """``alpha E`` for polarizabilities ``(..., )`` or ``(..., 3, 3)``."""
+    if alpha.dim() == field.dim() + 1:
+        return torch.einsum("...ab,...b->...a", alpha, field)
+    return alpha[..., None] * field
+
+
+def _cross_energy(term, coord, charge, cell, moments: dict, dipoles) -> torch.Tensor:
+    """``E(S + d) - E(d)`` summed: the energy of the sources ``S`` (``charge``
+    and ``moments``) plus their interaction with the fixed extra ``dipoles``,
+    from two sums on the term's own mesh."""
+    both = {**moments, "dipole": moments["dipole"] + dipoles}
+    alone = term(coord, torch.zeros_like(charge), cell, dipole=dipoles)
+    return term(coord, charge, cell, **both).sum() - alone.sum()
+
+
+def _induced_born_cotangents(
+    term, coord, charge, cell, moments, alpha, field, *, atom_energy, leaves
+) -> list[dict]:
+    r"""Per direction :math:`\alpha`, the derivatives of :math:`\sum_j
+    p_{j\alpha} = \sum_j E_j \cdot \alpha_j e_\alpha` with respect to
+    ``leaves`` (coordinates, raw charges, envelope, moments,
+    polarizabilities). At fixed :math:`d_j = \alpha_j e_\alpha` the sum is
+    minus the cross energy of the sources and the dipoles :math:`d`."""
+    keys = list(leaves)
+    own = torch.autograd.grad(
+        atom_energy, list(leaves.values()), retain_graph=True, allow_unused=True
+    )
+    rows = []
+    for axis in range(3):
+        direction = torch.zeros(3, dtype=field.dtype, device=field.device)
+        direction[axis] = 1.0
+        d = _response(alpha.detach(), direction.expand_as(field))
+        summed = (field * _response(alpha, direction.expand_as(field))).sum() - (
+            _cross_energy(term, coord, charge, cell, moments, d)
+        )
+        grads = torch.autograd.grad(summed, list(leaves.values()), retain_graph=True)
+        row = {
+            key: (g if o is None else g + o).detach()[0]
+            for key, g, o in zip(keys, grads, own, strict=True)
+        }
+        rows.append(row)
+    return rows

@@ -489,10 +489,10 @@ def _long_range_args() -> Argument:
         "a dipole induced by the long-range field of the model's charges "
         "(and dipoles and quadrupoles): `alpha_i E_i`, with the energy "
         "`-1/2 E_i . alpha_i E_i`. A linear response, not self-consistent. "
-        "The induced dipoles enter the Born tensor. The field is an explicit "
-        "sum over k-vectors, for cells of training size; the MD engine, "
-        "compressed models and Hessians refuse it. The other keys are the "
-        "charge head's.",
+        "The induced dipoles enter the Born tensor. The model's own forward "
+        "sums the field over explicit k-vectors, for cells of training size; "
+        "the MD engine takes it from the mesh. Hessians refuse it. The other "
+        "keys are the charge head's.",
     )
     return Argument(
         LONG_RANGE_KEY,

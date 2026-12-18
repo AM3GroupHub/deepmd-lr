@@ -119,9 +119,18 @@ E_i = -dE_lr / d mu_i          d_mu_i = alpha_i E_i          U = -1/2 sum_i E_i 
   `polarizability` in e Å²/V (times 14.3996 for Å³) and `field` in V/Å, both
   the model's own; in the ASE calculator `induced_dipoles`,
   `polarizabilities` and `field`.
-- The field is an explicit sum over k-vectors whatever `reciprocal.method`
-  is, so it suits cells of training size (atoms times k-vectors at most
-  1.3e8). The MD engine, compressed models and Hessians refuse it.
+- The model's own forward (training, the ASE calculator) sums the field
+  over explicit k-vectors whatever `reciprocal.method` is, so it suits cells
+  of training size (atoms times k-vectors at most 1.3e8).
+- The MD engine takes the field from the term's own sum (the mesh with
+  `pme`) and needs no second derivative of it: forces and Born tensors come
+  from the cross energy of the moments and the fixed induced dipoles, two
+  more sums per step and six more with Born tensors. It agrees with the
+  calculator to the mesh's error (PMN: forces 3e-3 meV/Å, Born 5e-6 e).
+- Compressed ([below](#dpa4c)) as well. One step of the PMN model, 8,640
+  atoms, GB10: 22 ms without the head, 46 ms with it, 98 ms with Born
+  tensors.
+- Hessians refuse it.
 - For the same charges, moments and polarizabilities the field agrees with
   mace-er's to 2e-10 V/Å.
 
@@ -141,8 +150,9 @@ E_i = -dE_lr / d mu_i          d_mu_i = alpha_i E_i          U = -1/2 sum_i E_i 
 ## DPA4C
 
 Training and uncompressed evaluation need nothing new. A compressed DPA4C
-returns the invariant features only, so the model computes the moments beside
-the kernel from a radial table
+returns the invariant features only, so the model computes the moments, and
+the `l = 2` features an anisotropic polarizability reads, beside the kernel
+from a radial table
 ([moment_table.py](../deepmd_lr/fitting/moment_table.py)):
 
 - The table is built at the first evaluation for the types present. It grows
