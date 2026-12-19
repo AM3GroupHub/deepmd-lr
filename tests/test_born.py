@@ -314,7 +314,6 @@ class TestGuards:
         assert every._fields == (
             "projected",
             "raw",
-            "local",
             "shift",
             "envelope",
             "dipole",

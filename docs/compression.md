@@ -18,6 +18,8 @@ model.enable_compression(table_stride_1=0.01)                      # a loaded mo
 - **The run's `charge_spin` is folded into the tables.** A forward with
   another one is refused.
 - The multi-GPU evaluator compresses once, before making replicas.
+- `model.hessian(...)` works on a compressed model: the Hessian of the network
+  the tables approximate ([hessian.md](hessian.md)).
 - A multipole or induced-dipole head takes its moments from a table beside
   the kernel ([multipoles](multipoles.md#dpa4c)).
 - The only new error is the tabulation, 1e-5 eV/Å in the forces.

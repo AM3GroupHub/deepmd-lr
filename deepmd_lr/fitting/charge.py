@@ -207,6 +207,47 @@ def filter_charges(
     return kept + share * deficit[:, None]
 
 
+def filter_slope(
+    charge: torch.Tensor,
+    total_charge: Any,
+    charge_filter: tuple[float, float],
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    r"""Each atom's filtered charge against its own, the restored total held
+    fixed: the factor on its charge derivative in the Born tensor.
+
+    .. math:: \frac{\partial}{\partial q_i}\, y_i (q_i + s)
+        = y'_i (q_i + s) + y_i, \qquad s = (Q - \sum_j y_j q_j) / \sum_j y_j
+
+    :math:`s` is global, as the projection's shift is, and held fixed in the
+    positions for the same reason (:mod:`deepmd_lr.born`); in the weights it
+    is not, so the result keeps the graph ``charge`` has. Zero for an atom
+    switched off, and everywhere in a frame with none left: the total such a
+    frame spreads over its atoms is taken as fixed, also where a
+    short-contact envelope weights the spread.
+    """
+    dtype = charge.dtype
+    weight = torch.ones_like(charge) if mask is None else mask.to(dtype)
+    c_t, delta = charge_filter
+    u = torch.clamp((charge.abs() - (c_t - delta)) / (2.0 * delta), 0.0, 1.0)
+    # d/du of 35 u^4 - 84 u^5 + 70 u^6 - 20 u^7, zero outside the window.
+    dy = torch.sign(charge) * 140.0 * (u * (1.0 - u)) ** 3 / (2.0 * delta)
+    own = charge_filter_weight(charge, c_t, delta)
+    y = own * weight
+    if hasattr(total_charge, "shape"):
+        total = torch.as_tensor(total_charge, dtype=dtype, device=charge.device)
+        total = total.reshape(-1).expand(charge.shape[0])
+    else:
+        total = torch.full(
+            charge.shape[:-1], float(total_charge), dtype=dtype, device=charge.device
+        )
+    y_sum = y.sum(dim=-1)
+    kept = y_sum > 0
+    deficit = total - (y * charge).sum(dim=-1)
+    share = torch.where(kept, deficit / torch.where(kept, y_sum, 1.0), 0.0)
+    return weight * (dy * (charge + share[:, None]) + own)
+
+
 def charge_mask(model: Any, atype: torch.Tensor) -> torch.Tensor:
     """Atoms eligible to carry charge, including fitting-type exclusions."""
     mask = model.atomic_model.make_atom_mask(atype).bool()

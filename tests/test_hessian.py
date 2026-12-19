@@ -8,11 +8,14 @@ What is pinned:
   differentiates to any order, the operators give the same rows and the same
   weight gradient; on Ewald, PME and the slab correction, which stop at
   second order, the rows match finite differences of the forces and the
-  weight gradient finite differences in the weights.
+  weight gradient finite differences in the weights. With charges alone and
+  with dipoles and quadrupoles beside them.
 - **The model**: the long-range term, the short-contact term, the charge
-  filter, charged frames and clusters are all in the Hessian; rows are rows of
-  the full matrix; the training rows reach the weights; what cannot be exact
-  is refused.
+  filter, charged frames and clusters are all in the Hessian, and so are a
+  multipole head and induced dipoles; rows are rows of the full matrix; the
+  training rows reach the weights; what cannot be exact is refused.
+- **Compressed models** give the Hessian of their own network, at the charge
+  state their tables hold, never through the compressed kernel.
 - **The loss**: the row term, its label flag, every row giving the full
   Hessian's error, and ``dp train`` with a Hessian pseudo-head.
 - **The step, pass by pass**: the same loss and weight gradient as one
@@ -29,6 +32,7 @@ import weakref
 import numpy as np
 import pytest
 import torch
+from deepmd.pt_expt.kernels.dpa4c.graph_compress import op_available
 from deepmd.pt_expt.model.get_model import get_model
 from deepmd.pt_expt.utils.env import DEVICE
 
@@ -39,12 +43,15 @@ from deepmd_lr.hessian import (
     long_range_energy,
 )
 from deepmd_lr.loss import LongRangeEnergyLoss
+from deepmd_lr.lr.multipole import IsolatedMultipoleEnergy, MultipoleLongRangeEnergy
 from deepmd_lr.lr.term import IsolatedLongRangeEnergy, LongRangeEnergy
 
 from .test_bridging import contact_frame
 from .test_dpa4 import DESCRIPTOR as DPA4_DESCRIPTOR
 from .test_dpa4 import roughened
+from .test_induced_dipole import build as build_induced
 from .test_joint_model import DESCRIPTOR, DT, FITTING, LONG_RANGE, frame
+from .test_moment_table import build as build_moments
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the model runs on GPU"
@@ -146,6 +153,20 @@ def toy_charges(x, weights):
     return q - q.mean(-1, keepdim=True)
 
 
+def toy_moments(x, weights, moments):
+    """Charges, and with ``moments`` 1 or 2 dipoles and quadrupoles too, all
+    smooth in the positions: the keywords of a long-range term."""
+    out = {"charge": toy_charges(x, weights)}
+    if moments:
+        separation = x[:, :, None, :] - x[:, None, :, :]
+        d2 = (separation**2).sum(-1)
+        dipole = ((weights * torch.exp(-d2 / 4.0))[..., None] * separation).sum(2)
+        out["dipole"] = dipole
+        if moments > 1:
+            out["quadrupole"] = 0.5 * dipole[..., :, None] * dipole[..., None, :]
+    return out
+
+
 def rows_of(energy, x0, index):
     x = x0.clone().requires_grad_(True)
     (g,) = torch.autograd.grad(energy(x), x, create_graph=True)
@@ -168,16 +189,18 @@ class TestLongRangeChainRule:
         probe = torch.randn(2, 4, 18, dtype=DT, device=DEVICE)
         return x0, weights, probe, [0, 4, 11, 17]
 
-    def test_it_is_autograd_where_autograd_goes_all_the_way(self, system):
+    @pytest.mark.parametrize("moments", [0, 1, 2], ids=["q", "mu", "theta"])
+    def test_it_is_autograd_where_autograd_goes_all_the_way(self, system, moments):
         x0, weights, probe, index = system
-        term = IsolatedLongRangeEnergy(alpha=0.4, isolated_kernel="dense")
+        kind = IsolatedMultipoleEnergy if moments else IsolatedLongRangeEnergy
+        term = kind(alpha=0.4, isolated_kernel="dense")
         lr = LongRangeHessian(term, None, None)
-        plain = rows_of(
-            lambda x: term(x, toy_charges(x, weights), None).sum(), x0, index
-        )
-        chain = rows_of(
-            lambda x: long_range_energy(lr, x, toy_charges(x, weights)), x0, index
-        )
+
+        def sources(x):
+            return toy_moments(x, weights, moments)
+
+        plain = rows_of(lambda x: term(x, box=None, **sources(x)).sum(), x0, index)
+        chain = rows_of(lambda x: long_range_energy(lr, x, **sources(x)), x0, index)
         torch.testing.assert_close(chain, plain, atol=1e-13, rtol=0)
         (g_plain,) = torch.autograd.grad((probe * plain).sum(), weights)
         (g_chain,) = torch.autograd.grad((probe * chain).sum(), weights)
@@ -200,23 +223,27 @@ class TestLongRangeChainRule:
         ],
         ids=["ewald", "pme", "slab"],
     )
+    @pytest.mark.parametrize("moments", [0, 1, 2], ids=["q", "mu", "theta"])
     def test_it_matches_differences_where_nvalchemiops_stops(
-        self, system, settings, rel
+        self, system, settings, rel, moments
     ):
         x0, weights, probe, index = system
         box = torch.diag(torch.tensor([9.0, 9.0, 18.0], dtype=DT, device=DEVICE))
         box = box.expand(2, 3, 3).contiguous()
-        term = LongRangeEnergy(alpha=0.4, **settings)
+        kind = MultipoleLongRangeEnergy if moments else LongRangeEnergy
+        term = kind(alpha=0.4, **settings)
         lr = LongRangeHessian(term, box, None)
 
         def rows(w):
             return rows_of(
-                lambda x: long_range_energy(lr, x, toy_charges(x, w)), x0, index
+                lambda x: long_range_energy(lr, x, **toy_moments(x, w, moments)),
+                x0,
+                index,
             )
 
         def force(x):
             x = x.clone().requires_grad_(True)
-            energy = term(x, toy_charges(x, weights), box).sum()
+            energy = term(x, box=box, **toy_moments(x, weights, moments)).sum()
             return torch.autograd.grad(energy, x)[0].reshape(2, -1)
 
         chain, h = rows(weights), 1e-4
@@ -410,12 +437,147 @@ class TestRefusals:
         assert os.environ["DP_CUDA_INFER"] == "1"
         assert os.environ["DP_AMP_INFER"] == "1"
 
-    def test_a_multipole_head(self):
-        cfg = config()
-        cfg["long_range"]["multipole_net"] = {"neuron": [8], "seed": 1, "lmax": 1}
-        model = roughened(get_model(cfg))
-        with pytest.raises(NotImplementedError, match="multipole"):
-            model.hessian(*frame(n_mol=3, box=10.0))
+
+# --------------------------------------------------------------------------
+# Multipole heads and induced dipoles.
+# --------------------------------------------------------------------------
+
+
+def multipole_model(lmax: int):
+    """The model of the tests above with a multipole head of degree ``lmax``."""
+    cfg = config()
+    cfg["long_range"]["multipole_net"] = {"neuron": [8], "seed": 1, "lmax": lmax}
+    return roughened(get_model(cfg))
+
+
+class TestMoments:
+    @pytest.mark.parametrize("lmax", [1, 2])
+    def test_a_multipole_head(self, lmax):
+        assert_hessian(multipole_model(lmax), *frame(n_mol=3, box=10.0))
+
+    @pytest.mark.parametrize(
+        "case",
+        [("dpa4c", 0, False), ("dpa4c", 2, True), ("dpa4", 1, False)],
+        ids=["dpa4c-iso", "dpa4c-l2-aniso", "dpa4-l1-iso"],
+    )
+    def test_induced_dipoles(self, case):
+        descriptor, multipole, anisotropic = case
+        model = build_induced(descriptor, multipole, anisotropic=anisotropic)
+        assert_hessian(model, *frame(n_mol=3, box=10.0))
+
+    def test_induced_dipoles_on_the_mesh(self):
+        """The energy's sum on the PME mesh, the field's an explicit one: the
+        model's own forward takes both."""
+        model = build_induced("dpa4c", 1, anisotropic=True)
+        model.long_range_energy = model.long_range_energy_for(
+            torch.eye(3, dtype=DT) * 10.0,
+            [True] * 3,
+            {"method": "pme", "alpha": 0.4, "mesh_dimensions": [24, 24, 24]},
+        )
+        assert_hessian(model, *frame(n_mol=3, box=10.0), rel=5e-6)
+
+    def test_induced_dipoles_of_a_cluster(self):
+        model = build_induced("dpa4c", 1, anisotropic=True)
+        coord, atype, _ = frame(n_mol=3, box=10.0)
+        assert_hessian(model, coord, atype, None)
+
+    def test_training_rows_reach_every_head(self):
+        """The rows' weight gradient reaches the multipole and polarizability
+        heads, and is the finite difference of the rows."""
+        model = pseudo_head(build_induced("dpa4c", 1, anisotropic=True).train(), 3)
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        passes = model(coord, atype, box=box)["hessian_rows"]
+        index = passes.rows
+        rows = passes.all(create_graph=True)
+        probe = torch.randn_like(rows)
+        (probe * rows).sum().backward()
+        for head in (model.multipole_fitting, model.induced_fitting):
+            parameter = next(head.parameters())
+            analytic = float(parameter.grad.reshape(-1)[0])
+            assert analytic != 0.0
+
+            def loss(step, parameter=parameter):
+                with torch.no_grad():
+                    parameter.reshape(-1)[0] += step
+                try:
+                    return float(
+                        (probe * model.hessian(coord, atype, box, rows=index)).sum()
+                    )
+                finally:
+                    with torch.no_grad():
+                        parameter.reshape(-1)[0] -= step
+
+            e = 1e-5
+            expected = (loss(e) - loss(-e)) / (2 * e)
+            assert analytic == pytest.approx(expected, rel=1e-5)
+
+
+# --------------------------------------------------------------------------
+# Compressed models.
+# --------------------------------------------------------------------------
+
+
+def state(q: float, m: float) -> torch.Tensor:
+    return torch.tensor([[q, m]], dtype=torch.float64, device=DEVICE)
+
+
+def compressible(lmax: int | None):
+    """A charge-conditioned float32 model, the one precision compression
+    takes: short-range alone for ``lmax`` None, else with induced dipoles
+    and a multipole head of degree ``lmax`` (none for 0)."""
+    if lmax is not None:
+        return build_moments(lmax, "float32", anisotropic=True)
+    cfg = config(long_range=False)
+    cfg["descriptor"].update(
+        precision="float32", add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0]
+    )
+    cfg["fitting_net"]["precision"] = "float32"
+    return roughened(get_model(cfg))
+
+
+@pytest.mark.skipif(not op_available(), reason="needs the compression operator")
+class TestCompressed:
+    """In float32, the one precision compression takes: the network is the
+    same before and after, so the Hessians agree to round-off."""
+
+    @pytest.mark.parametrize(
+        "lmax", [None, 0, 1, 2], ids=["short-range", "q", "mu", "theta"]
+    )
+    @pytest.mark.parametrize("folded", [(0.0, 1.0), (1.0, 2.0)], ids=["0-1", "1-2"])
+    def test_it_is_the_networks_own(self, lmax, folded):
+        """Induced dipoles on every long-range model, beside a multipole head
+        of degree ``lmax``; at the default charge state and at another one
+        folded into the tables."""
+        model = compressible(lmax)
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        reference = model.hessian(coord, atype, box, charge_spin=state(*folded))
+        model.enable_compression(charge_spin=folded)
+        descriptor = model.atomic_model.descriptor
+        hessian = model.hessian(coord, atype, box)
+        assert descriptor.compress
+        scale = float(reference.abs().max())
+        torch.testing.assert_close(hessian, reference, atol=1e-5 * scale, rtol=0)
+
+    def test_the_kernel_is_never_reached(self, monkeypatch):
+        """It has a first-order backward only: the Hessian's dense graph,
+        without CSR views, keeps DeePMD-kit on the network."""
+        from deepmd.pt_expt.kernels.dpa4c import graph_compress
+
+        model = compressible(1)
+        model.enable_compression()
+        coord, atype, box = frame(n_mol=3, box=10.0)
+        calls = []
+        kernel = graph_compress.dpa4c_graph_compress
+        monkeypatch.setattr(
+            graph_compress,
+            "dpa4c_graph_compress",
+            lambda *a, **k: calls.append(1) or kernel(*a, **k),
+        )
+        model(coord, atype, box=box)
+        assert calls  # the forward does use it
+        calls.clear()
+        model.hessian(coord, atype, box)
+        assert not calls
 
 
 # --------------------------------------------------------------------------
@@ -629,6 +791,11 @@ class TestByPass:
     def test_it_is_the_joint_step(self, monkeypatch, atoms_per_pass, settings):
         """Two frames with long range, four rows in one, two or four passes."""
         self.assert_joint_step(monkeypatch, build(), atoms_per_pass, settings)
+
+    @pytest.mark.parametrize("atoms_per_pass", [1024, 36], ids=["1", "2"])
+    def test_induced_dipoles_too(self, monkeypatch, atoms_per_pass):
+        model = build_induced("dpa4c", 1, anisotropic=True)
+        self.assert_joint_step(monkeypatch, model, atoms_per_pass, {})
 
     @pytest.mark.parametrize("atoms_per_pass", [1024, 36], ids=["1", "2"])
     def test_dpa4_too(self, monkeypatch, atoms_per_pass):

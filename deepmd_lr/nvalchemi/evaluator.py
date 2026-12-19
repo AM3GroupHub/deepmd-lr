@@ -513,11 +513,6 @@ class DistributedEvaluator:
         if self.charge_filter is not None:
             if not long_range:
                 raise ValueError("charge_filter needs a model with a long_range block")
-            if self.compute_born:
-                raise ValueError(
-                    "charge_filter cannot be combined with Born charges or an "
-                    "efield yet: the Born tensor is built from unfiltered charges"
-                )
         #: High-frequency dielectric constant. ``results['charge']`` and
         #: ``results['born_charge']`` -- and therefore the field force -- are
         #: scaled by sqrt(eps_inf); energies and field-free forces are not.

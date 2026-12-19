@@ -203,7 +203,7 @@ class LongRangeCalculator(Calculator):
         zero, those above
         ``c_t + delta`` kept, with a C^3 polynomial between, and the total
         restored on the atoms that keep charge; see
-        :func:`~deepmd_lr.fitting.charge.filter_charges`. Refused with a field.
+        :func:`~deepmd_lr.fitting.charge.filter_charges`.
 
     Examples
     --------
@@ -293,11 +293,6 @@ class LongRangeCalculator(Calculator):
         if effective is not None:
             if not self._has_long_range:
                 raise ValueError("charge_filter needs a model with a long_range block")
-            if self.efield is not None:
-                raise ValueError(
-                    "charge_filter cannot be combined with an efield yet: the "
-                    "field force is built from unfiltered Born charges"
-                )
 
     def _atom_types(self, atoms: Any) -> torch.Tensor:
         """Map ASE chemical symbols onto the model's type indices."""

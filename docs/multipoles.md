@@ -130,7 +130,7 @@ E_i = -dE_lr / d mu_i          d_mu_i = alpha_i E_i          U = -1/2 sum_i E_i 
 - Compressed ([below](#dpa4c)) as well. One step of the PMN model, 8,640
   atoms, GB10: 22 ms without the head, 46 ms with it, 98 ms with Born
   tensors.
-- Hessians refuse it.
+- Hessians include it, exactly ([hessian.md](hessian.md)).
 - For the same charges, moments and polarizabilities the field agrees with
   mace-er's to 2e-10 V/Å.
 

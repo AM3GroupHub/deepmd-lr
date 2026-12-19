@@ -105,6 +105,7 @@ from deepmd_lr.fitting.charge import (
     charge_mask,
     check_charge_filter,
     filter_charges,
+    filter_slope,
     project_to_total_charge,
     projection_shift,
     resolve_charge_spin,
@@ -454,9 +455,6 @@ class _Charges(NamedTuple):
     projected: torch.Tensor
     #: The charge head's output.
     raw: torch.Tensor
-    #: What the Born tensor differentiates: the raw charges, or with a
-    #: short-contact envelope ``w (raw + shift)`` at a fixed shift.
-    local: torch.Tensor
     #: ``(nf,)``, what the projection added to every atom that carries weight.
     shift: torch.Tensor
     #: The short-contact envelope the projection was weighted with, a
@@ -1367,19 +1365,10 @@ class LongRangeEnergyModel(EnergyModel):
         if not return_raw:
             return projected
         shift = projection_shift(projected, raw, weight)
-        # The Born tensor differentiates the LOCAL charges, not the projected
-        # ones. The projection's shift is a global mean, which couples every
-        # atom to every other one and would put unbounded distant terms into
-        # a quantity that must be local -- see `deepmd_lr/born.py` -- so it is
-        # held fixed: the raw charges themselves without an envelope, and
-        # ``w (raw + shift)`` with one.
-        local = raw
-        if envelope is not None:
-            local = envelope * (raw + shift.detach()[:, None])
         dipole, quadrupole = self._moments(features, atype, equivariant, weight)
         polarizability = self._polarizability(features, atype, equivariant, weight)
         return _Charges(
-            projected, raw, local, shift, envelope, dipole, quadrupole, polarizability
+            projected, raw, shift, envelope, dipole, quadrupole, polarizability
         )
 
     def _polarizability(
@@ -1561,11 +1550,6 @@ class LongRangeEnergyModel(EnergyModel):
         charge_filter = self.effective_charge_filter
         if charge_filter is None:
             return lambda charges: charges.projected
-        if self.compute_born:
-            raise NotImplementedError(
-                "charge_filter cannot be combined with Born charges yet: "
-                "the Born tensor is built from the unfiltered charges"
-            )
         total = charge_spin[:, 0] if charge_spin is not None else 0.0
         return lambda charges: filter_charges(
             charges.projected,
@@ -1658,11 +1642,32 @@ class LongRangeEnergyModel(EnergyModel):
             )
         born = None
         if self.compute_born:
+            slope = None
+            if self.effective_charge_filter is not None:
+                # Each atom's charge derivative through the filter, at the
+                # total it restored (`filter_slope`).
+                slope = filter_slope(
+                    charges.projected,
+                    charge_spin[:, 0] if charge_spin is not None else 0.0,
+                    self.effective_charge_filter,
+                    mask,
+                ).reshape(-1)
+            # The Born tensor differentiates the LOCAL charges, not the
+            # projected ones. The projection's shift is a global mean, which
+            # couples every atom to every other one and would put unbounded
+            # distant terms into a quantity that must be local -- see
+            # `deepmd_lr/born.py` -- so it is held fixed in the positions: the
+            # raw charges themselves without an envelope, ``w (raw + shift)``
+            # with one.
+            envelope = shift = None
+            if charges.envelope is not None:
+                envelope = charges.envelope.reshape(-1)
+                shift = charges.shift[:, None].expand(nf, nloc).reshape(-1)
             # A second, cheaper VJP over the tape the gradient above left
             # alive; one pass covers every edge (`deepmd_lr.born`).
             born = born_charges(
                 charge,
-                charges.local.reshape(-1),
+                charges.raw.reshape(-1),
                 edge_vec,
                 shared["edge_index"],
                 shared["edge_mask"],
@@ -1671,6 +1676,9 @@ class LongRangeEnergyModel(EnergyModel):
                 dipole=(
                     None if charges.dipole is None else charges.dipole.reshape(-1, 3)
                 ),
+                weight=slope,
+                envelope=envelope,
+                shift=shift,
             )
         if born is not None and induced is not None:
             # The induced dipoles move with every atom: through the field's
@@ -1898,7 +1906,9 @@ class LongRangeEnergyModel(EnergyModel):
         ``rows`` given, ``(nf, k, 3 nloc)``. Exact: autograd through the
         network and the long-range term by the chain rule of
         :mod:`deepmd_lr.hessian`. Differentiable in the weights in training
-        mode. Refused on a compressed model and with inference kernels on.
+        mode. The inference kernels are off while it is taken, and a
+        compressed model gives the Hessian of the network its tables
+        approximate (:func:`~deepmd_lr.hessian.total_energy`).
         """
         nf, nloc = atype.shape[0], atype.shape[1]
         coord = coord.reshape(nf, nloc, 3)
@@ -1906,7 +1916,9 @@ class LongRangeEnergyModel(EnergyModel):
             box = box.reshape(nf, 3, 3)
             if not bool(box.detach().any()):
                 box = None  # DeePMD-kit's no-cell frame, as in `forward`
-        if self.has_long_range:
+        if self.has_long_range or self._compressed_charge_spin is not None:
+            # As the forward: a compressed model's at the state its tables
+            # hold, and no other.
             charge_spin = resolve_charge_spin(self, charge_spin, nf, coord)
         if rows is None:
             rows = torch.arange(3 * nloc, device=coord.device)

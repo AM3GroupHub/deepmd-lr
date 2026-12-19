@@ -491,7 +491,7 @@ def _long_range_args() -> Argument:
         "`-1/2 E_i . alpha_i E_i`. A linear response, not self-consistent. "
         "The induced dipoles enter the Born tensor. The model's own forward "
         "sums the field over explicit k-vectors, for cells of training size; "
-        "the MD engine takes it from the mesh. Hessians refuse it. The other "
+        "the MD engine takes it from the mesh. The other "
         "keys are the charge head's.",
     )
     return Argument(

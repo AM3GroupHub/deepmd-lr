@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: MIT
 r"""Hessians of a ``dp_lr`` model, and the long-range part by the chain rule.
 
-The long-range energy is quadratic in the charges, ``E = ½ qᵀ J(x) q``, with
-``J`` the smooth Ewald kernel (and the slab correction) evaluated by
-nvalchemiops, whose derivatives stop at second order. The charges are
-DeePMD-kit's network output, ``q(x; θ)``, plain PyTorch to any order. A
-Hessian needs two position derivatives of ``E`` and a Hessian *loss* one more,
-in the weights, which reaches ``J`` only through the charges:
+The long-range energy is quadratic in the sources, ``E = ½ qᵀ J(x) q``, with
+``q`` the charges, or with a multipole head every atom's charge, dipole and
+quadrupole packed in one vector (:func:`pack_sources`), and ``J`` the smooth
+Ewald kernel (and the slab correction) evaluated by nvalchemiops, whose
+derivatives stop at second order. The sources are DeePMD-kit's network
+output, ``q(x; θ)``, plain PyTorch to any order. A Hessian needs two position
+derivatives of ``E`` and a Hessian *loss* one more, in the weights, which
+reaches ``J`` only through the sources:
 
 .. math::
     H v = E_{xx} v + E_{xq} p + D^\mathsf{T}(E_{qx} v + E_{qq} p)
         + \sum_j \varphi_j \nabla^2 q_j\, v,
     \qquad p = D v,\ D = \partial q / \partial x,\ \varphi = J q.
 
-Every derivative of ``E`` there is a linear or bilinear map in charge space,
-and so is every derivative of those maps with respect to the charges:
+Every derivative of ``E`` there is a linear or bilinear map in source space,
+and so is every derivative of those maps with respect to the sources:
 
 ========================  =========================================  ======
 operator                  value                                      order
@@ -27,13 +29,17 @@ operator                  value                                      order
 ========================  =========================================  ======
 
 Each is a custom autograd function whose backward is built from the others,
-so autograd composes them, through the charges, to any order. In positions
+so autograd composes them, through the sources, to any order. In positions
 they go to second order, which is all a Hessian takes; beyond it they return
 nothing, and a Hessian loss differentiates the weights only. nvalchemiops is
 asked for at most a second derivative throughout, except for
 :class:`_Third`'s ``J_xx[a, b] c``: it reaches the loss gradient (never the
 Hessian itself) and is a central difference, fourth order, of
 :class:`_Mixed`'s exact second derivatives along ``b``.
+
+Induced dipoles add ``U = -½ Σ F_i·α_i F_i``, with ``F`` the explicit field
+of :func:`deepmd_lr.lr.induced.long_range_field`, the model's own: plain
+PyTorch, differentiable to any order, so autograd takes it as it is.
 
 A Hessian loss takes its rows one pass at a time (:class:`RowPasses`,
 :func:`supervise_by_pass`): each pass's share of the loss goes into the
@@ -42,6 +48,7 @@ one, so only one pass's second-order graph is alive at a time.
 """
 
 import contextlib
+import functools
 import hashlib
 import os
 from collections.abc import (
@@ -60,6 +67,7 @@ __all__ = [
     "full_hessian",
     "hessian_rows",
     "long_range_energy",
+    "pack_sources",
     "sample_rows",
     "supervise_by_pass",
     "total_energy",
@@ -83,16 +91,43 @@ class LongRangeHessian(NamedTuple):
     step: float = THIRD_ORDER_STEP
 
     def energy(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-        """The summed energy of charges ``c`` at positions ``x``."""
-        return self.term(x, c, self.box, mask=self.mask).sum()
+        """The summed energy of sources ``c`` at positions ``x``: charges
+        ``(nf, nloc)``, or packed moments (:func:`pack_sources`)."""
+        if c.dim() == 2:
+            return self.term(x, c, self.box, mask=self.mask).sum()
+        moments = {"dipole": c[..., 1:4]}
+        if c.shape[-1] > 4:
+            moments["quadrupole"] = c[..., 4:].unflatten(-1, (3, 3))
+        return self.term(x, c[..., 0], self.box, mask=self.mask, **moments).sum()
+
+
+def pack_sources(
+    charge: torch.Tensor,
+    dipole: torch.Tensor | None = None,
+    quadrupole: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Every atom's sources as one vector: the charges ``(nf, nloc)`` alone,
+    or ``(nf, nloc, 4)`` with dipoles and ``(nf, nloc, 13)`` with
+    quadrupoles too (charge, dipole, the quadrupole's nine elements)."""
+    if dipole is None:
+        return charge
+    parts = [charge[..., None], dipole]
+    if quadrupole is not None:
+        parts.append(quadrupole.flatten(-2))
+    dtype = functools.reduce(torch.promote_types, [t.dtype for t in parts])
+    return torch.cat([t.to(dtype) for t in parts], dim=-1)
 
 
 def long_range_energy(
-    lr: LongRangeHessian, coord: torch.Tensor, charge: torch.Tensor
+    lr: LongRangeHessian,
+    coord: torch.Tensor,
+    charge: torch.Tensor,
+    dipole: torch.Tensor | None = None,
+    quadrupole: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The summed long-range energy, differentiable twice in positions and to
-    any order in the charges (the module docstring says how)."""
-    return _Energy.apply(coord, charge, lr)
+    any order in the sources (the module docstring says how)."""
+    return _Energy.apply(coord, pack_sources(charge, dipole, quadrupole), lr)
 
 
 # --------------------------------------------------------------------------
@@ -373,25 +408,6 @@ def kernels_off() -> Iterator[None]:
                 os.environ[key] = value
 
 
-def check_ready(model: Any) -> None:
-    """Refuse what cannot give an exact Hessian, naming the fix."""
-    from deepmd_lr.model.lr_model import (
-        _is_compressed,
-    )
-
-    if _is_compressed(model):
-        raise NotImplementedError(
-            "a compressed model has no second derivative: its descriptor runs "
-            "from spline tables through a CUDA operator with a first-order "
-            "backward only. Compute Hessians on the uncompressed model."
-        )
-    if getattr(model, "has_multipoles", False) or getattr(model, "has_induced", False):
-        raise NotImplementedError(
-            "Hessians with a multipole head or induced dipoles are not "
-            "supported yet; the long-range chain rule covers charges only"
-        )
-
-
 def total_energy(
     model: Any,
     coord: torch.Tensor,
@@ -406,10 +422,14 @@ def total_energy(
 
     The neighbour graph is rebuilt from ``coord``, as DeePMD-kit's own
     Hessian does, so the edges follow the positions instead of being a
-    detached leaf. On it: the short-range model, with DeePMD-kit's
+    detached leaf. It is dense, without the CSR views the compressed DPA4C
+    kernel needs, so a compressed model runs the network its tables
+    approximate, at the charge state they hold: its weights stay beside the
+    tables. On it: the short-range model, with DeePMD-kit's
     bridging where the model has it, and the long-range term on the charges
-    the shared backbone gives, by the chain rule of
-    :func:`long_range_energy`.
+    and moments the shared backbone gives, by the chain rule of
+    :func:`long_range_energy`, with the induced dipoles' energy in plain
+    PyTorch.
     """
     from deepmd.pt_expt.utils.graph_builder import (
         build_neighbor_graph_for_method,
@@ -417,6 +437,10 @@ def total_energy(
 
     from deepmd_lr.fitting.charge import (
         charge_mask,
+    )
+    from deepmd_lr.lr.induced import (
+        induced_dipoles,
+        long_range_field,
     )
     from deepmd_lr.lr.multipole import (
         isolated_multipole_term_for,
@@ -453,6 +477,7 @@ def total_energy(
         mask,
         edges,
         return_raw=True,
+        equivariant=captured.get("equivariant"),
     )
     charge = model._charge_filter_for(charge_spin, mask)(charges)
     term = (
@@ -461,7 +486,12 @@ def total_energy(
         else isolated_multipole_term_for(model.long_range_energy)
     )
     lr = LongRangeHessian(term, box, mask)
-    return energy + long_range_energy(lr, coord, charge)
+    energy = energy + long_range_energy(lr, coord, charge, **charges.moments)
+    if model.has_induced:
+        field = long_range_field(term, coord, charge, box, mask, **charges.moments)
+        _, response = induced_dipoles(field, charges.polarizability)
+        energy = energy + response.sum()
+    return energy
 
 
 #: The training step being taken, for seeded rows (:func:`sample_rows`). The
@@ -560,7 +590,6 @@ class RowPasses:
         aparam: torch.Tensor | None = None,
         rows_per_pass: int | None = None,
     ) -> None:
-        check_ready(model)
         nf, nloc = atype.shape[0], atype.shape[1]
         copies = rows_per_pass or max(1, ATOMS_PER_PASS // (nf * nloc))
         self.model = model

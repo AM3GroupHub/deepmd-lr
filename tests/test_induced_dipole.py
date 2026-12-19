@@ -364,12 +364,6 @@ class TestPlumbing:
         assert block["alpha_scale"] == 0.01
         assert block["positive"] is False
 
-    def test_hessians_are_refused(self):
-        model = build("dpa4c", 0, anisotropic=False)
-        coord, atype, cell = frame(n_mol=2, box=10.0)
-        with pytest.raises(NotImplementedError, match="induced dipoles"):
-            model.hessian(coord, atype, cell)
-
 
 def test_training_through_the_cli(tmp_path):
     """`dp train` on a model with induced dipoles: the schema takes the block,
