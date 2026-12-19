@@ -455,9 +455,6 @@ class _Charges(NamedTuple):
     projected: torch.Tensor
     #: The charge head's output.
     raw: torch.Tensor
-    #: What the Born tensor differentiates: the raw charges, or with a
-    #: short-contact envelope ``w (raw + shift)`` at a fixed shift.
-    local: torch.Tensor
     #: ``(nf,)``, what the projection added to every atom that carries weight.
     shift: torch.Tensor
     #: The short-contact envelope the projection was weighted with, a
@@ -1368,19 +1365,10 @@ class LongRangeEnergyModel(EnergyModel):
         if not return_raw:
             return projected
         shift = projection_shift(projected, raw, weight)
-        # The Born tensor differentiates the LOCAL charges, not the projected
-        # ones. The projection's shift is a global mean, which couples every
-        # atom to every other one and would put unbounded distant terms into
-        # a quantity that must be local -- see `deepmd_lr/born.py` -- so it is
-        # held fixed: the raw charges themselves without an envelope, and
-        # ``w (raw + shift)`` with one.
-        local = raw
-        if envelope is not None:
-            local = envelope * (raw + shift.detach()[:, None])
         dipole, quadrupole = self._moments(features, atype, equivariant, weight)
         polarizability = self._polarizability(features, atype, equivariant, weight)
         return _Charges(
-            projected, raw, local, shift, envelope, dipole, quadrupole, polarizability
+            projected, raw, shift, envelope, dipole, quadrupole, polarizability
         )
 
     def _polarizability(
@@ -1664,11 +1652,22 @@ class LongRangeEnergyModel(EnergyModel):
                     self.effective_charge_filter,
                     mask,
                 ).reshape(-1)
+            # The Born tensor differentiates the LOCAL charges, not the
+            # projected ones. The projection's shift is a global mean, which
+            # couples every atom to every other one and would put unbounded
+            # distant terms into a quantity that must be local -- see
+            # `deepmd_lr/born.py` -- so it is held fixed in the positions: the
+            # raw charges themselves without an envelope, ``w (raw + shift)``
+            # with one.
+            envelope = shift = None
+            if charges.envelope is not None:
+                envelope = charges.envelope.reshape(-1)
+                shift = charges.shift[:, None].expand(nf, nloc).reshape(-1)
             # A second, cheaper VJP over the tape the gradient above left
             # alive; one pass covers every edge (`deepmd_lr.born`).
             born = born_charges(
                 charge,
-                charges.local.reshape(-1),
+                charges.raw.reshape(-1),
                 edge_vec,
                 shared["edge_index"],
                 shared["edge_mask"],
@@ -1678,6 +1677,8 @@ class LongRangeEnergyModel(EnergyModel):
                     None if charges.dipole is None else charges.dipole.reshape(-1, 3)
                 ),
                 weight=slope,
+                envelope=envelope,
+                shift=shift,
             )
         if born is not None and induced is not None:
             # The induced dipoles move with every atom: through the field's

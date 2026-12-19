@@ -224,6 +224,8 @@ def born_charges(
     eps_inf: float = 1.0,
     dipole: torch.Tensor | None = None,
     weight: torch.Tensor | None = None,
+    envelope: torch.Tensor | None = None,
+    shift: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-atom Born effective charge tensors, shape ``(nf, nloc, 3, 3)``.
 
@@ -262,6 +264,11 @@ def born_charges(
         the positions and not in the weights: the cotangent of the one
         backward, so with ``create_graph`` the tensor still follows it. A
         charge filter's slope (:func:`~deepmd_lr.fitting.charge.filter_slope`).
+    envelope, shift
+        ``(N,)`` each, for a model with a short-contact envelope: the local
+        charge is then ``envelope (raw + shift)``, with the projection's
+        ``shift`` held fixed in the positions and, like ``weight``, not in
+        the weights.
 
     Returns
     -------
@@ -285,10 +292,16 @@ def born_charges(
     # feeds exactly one atom's charge, its centre, so the summed cotangent
     # carries no cross terms; with message passing it is the pair form of
     # the module docstring.
+    cotangent = torch.ones_like(raw) if weight is None else weight
+    outputs, cotangents = [raw], [cotangent]
+    if envelope is not None:
+        # d[w (raw + s)] at fixed s, with s a cotangent rather than a detached
+        # value, so that the tensor follows it through the weights.
+        outputs, cotangents = [envelope * raw, envelope], [cotangent, cotangent * shift]
     (g,) = torch.autograd.grad(
-        raw,
+        outputs,
         edge_vec,
-        grad_outputs=torch.ones_like(raw) if weight is None else weight,
+        grad_outputs=cotangents,
         create_graph=create_graph,
         retain_graph=True,
     )

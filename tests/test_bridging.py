@@ -169,6 +169,38 @@ class TestBridging:
 
         assert -derivative(displaced, 2e-4) == pytest.approx(float(force), abs=5e-6)
 
+    def test_born_charges_are_differentiable_in_the_weights(self, kind):
+        """What a Born loss on a shielded model needs: the projection's shift
+        is held fixed in the positions, not in the weights. The oxygen touches
+        both its hydrogens: with one contact per atom the shift's term cancels
+        in the pair form and any treatment of it passes."""
+        model = build(kind)
+        model.compute_born = True
+        model.train()
+        coord, atype, cell = squeezed(0.8)
+        coord[0, 2] = coord[0, 0] + torch.tensor(
+            [0.0, 0.85, 0.0], dtype=DT, device=DEVICE
+        )
+        born = evaluate(model, coord, atype, cell)["born_charge"]
+        probe = torch.randn_like(born)
+        (probe * born).sum().backward()
+        parameter = next(model.charge_fitting.parameters())
+        analytic = float(parameter.grad.reshape(-1)[0])
+        assert analytic != 0.0
+        model.eval()
+
+        def loss(step):
+            with torch.no_grad():
+                parameter.reshape(-1)[0] += step
+            try:
+                born = evaluate(model, coord, atype, cell)["born_charge"]
+                return float((probe * born).sum())
+            finally:
+                with torch.no_grad():
+                    parameter.reshape(-1)[0] -= step
+
+        assert analytic == pytest.approx(derivative(loss, 1e-5), rel=1e-5)
+
     def test_the_shield_has_its_own_key(self, kind):
         model = build(kind)
         model.set_charge_shield([0.6, 1.0])
