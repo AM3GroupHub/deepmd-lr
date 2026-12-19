@@ -46,6 +46,10 @@ from nvalchemiops.torch.interactions.electrostatics._multipole_moments import (
 from nvalchemiops.torch.interactions.electrostatics.multipole_electrostatics import (
     multipole_reciprocal_space_energy,
 )
+from nvalchemiops.torch.interactions.electrostatics.multipole_scf_cache import (
+    NormMode,
+    prepare_multipole_scf_cache,
+)
 from nvalchemiops.torch.interactions.electrostatics.pme_multipole import (
     multipole_pme_reciprocal_space,
 )
@@ -293,13 +297,15 @@ class MultipoleLongRangeEnergy(LongRangeEnergy):
                 theirs = background * (self.alpha / split) ** 2
                 energy = energy + ELECTROSTATIC_CONVERSION * (theirs - background)
             else:
+                cache = self._ewald_tables(cell[frame], sigma, split, moments)
                 energy = multipole_reciprocal_space_energy(
                     coord[frame],
                     moments,
                     cell[frame],
                     sigma=sigma,
                     alpha=split,
-                    k_cutoff=self.k_cutoff,
+                    k_cutoff=None if cache is not None else self.k_cutoff,
+                    cache=cache,
                 )
                 root = math.sqrt(math.pi)
                 own = self.alpha / root * q * q
@@ -317,6 +323,48 @@ class MultipoleLongRangeEnergy(LongRangeEnergy):
                 coord, charge, cell, self.pbc, dipole, quadrupole
             )
         return energy.reshape(nf, nloc, 1)
+
+    def _ewald_tables(
+        self,
+        cell: torch.Tensor,
+        sigma: float,
+        split: float,
+        moments: torch.Tensor,
+    ) -> Any:
+        """nvalchemiops' k-space tables for ``cell``, kept while the cell
+        stays the same; None for a cell with a gradient.
+
+        Without them every call rebuilds them on the host, which dominates a
+        Hessian's time (the same cell, many calls). They are detached from
+        the cell, so a stress, which needs them in the graph, rebuilds them.
+        """
+        if cell.requires_grad:
+            return None
+        l_max = math.isqrt(moments.shape[-1]) - 1
+        key = (
+            tuple(cell.detach().reshape(-1).tolist()),
+            str(cell.device),
+            cell.dtype,
+            l_max,
+            sigma,
+            split,
+            self.k_cutoff,
+        )
+        kept = getattr(self, "_tables", None)
+        if kept is None or kept[0] != key:
+            tables = prepare_multipole_scf_cache(
+                cell.detach(),
+                sigma=sigma,
+                receiver_sigmas=[sigma],
+                k_cutoff=self.k_cutoff,
+                l_max=l_max,
+                density_normalize=NormMode.MULTIPOLES,
+                feature_normalize=NormMode.MULTIPOLES,
+                alpha=split,
+                device=cell.device,
+            )
+            kept = self._tables = (key, tables)
+        return kept[1]
 
 
 class IsolatedMultipoleEnergy(IsolatedLongRangeEnergy):

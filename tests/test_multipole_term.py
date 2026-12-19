@@ -20,6 +20,9 @@ What is pinned:
 - **The slab correction**: nvalchemiops' atom by atom when there are only
   charges, and with moments against the same atoms as point charges under
   the charge term's own correction.
+- **Kept k-space tables**: an explicit sum that keeps nvalchemiops' tables
+  for its cell gives what a fresh one gives, after the cell changes too, and
+  a cell gradient is never taken through them.
 - **What is refused**: a periodic term on a frame without a cell.
 """
 
@@ -270,6 +273,44 @@ class TestMesh:
         cell = np.eye(3) * 12.4
         assert system_mesh(settings, cell) == (10, 10, 10)
         assert multipole_mesh(settings, cell) == (20, 20, 20)
+
+
+class TestKeptTables:
+    def test_they_change_nothing(self):
+        kept = term()
+        frames = [system(seed=1), system(seed=2, box=10.0), system(seed=1)]
+        for coord, charge, dipole, quadrupole, cell in frames:
+            args = (tensor(coord)[None], tensor(charge)[None], tensor(cell)[None])
+            moments = {
+                "dipole": tensor(dipole)[None],
+                "quadrupole": tensor(quadrupole)[None],
+            }
+            torch.testing.assert_close(
+                kept(*args, **moments), term()(*args, **moments), atol=0, rtol=0
+            )
+            assert kept._tables is not None
+
+    def test_a_cell_gradient_does_not_go_through_them(self):
+        coord, charge, dipole, quadrupole, cell = system()
+        kept = term()
+
+        def cell_gradient(t):
+            box = tensor(cell)[None].requires_grad_(True)
+            e = t(
+                tensor(coord)[None], tensor(charge)[None], box,
+                dipole=tensor(dipole)[None], quadrupole=tensor(quadrupole)[None],
+            ).sum()  # fmt: skip
+            return torch.autograd.grad(e, box)[0]
+
+        energy(coord, charge, dipole, quadrupole, cell)
+        kept(
+            tensor(coord)[None], tensor(charge)[None], tensor(cell)[None],
+            dipole=tensor(dipole)[None], quadrupole=tensor(quadrupole)[None],
+        )  # fmt: skip
+        assert kept._tables is not None
+        fresh = cell_gradient(term())
+        assert float(fresh.abs().max()) > 1e-3
+        torch.testing.assert_close(cell_gradient(kept), fresh, atol=0, rtol=0)
 
 
 class TestFramesAndMask:
