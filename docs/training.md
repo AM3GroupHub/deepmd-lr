@@ -92,7 +92,7 @@ them:
 - **Use it in the LR and FT stages.** `lcurve.out` gains `rmse_bec`.
 - **Cost:** the Born tensor is computed and differentiated on every batch.
 - Born tensors are then fitted, not predicted: keep labelled frames aside to
-  judge them. Not available with `long_range.charge_filter`.
+  judge them.
 
 ## Supervising Hessians: `pref_h`
 

@@ -56,6 +56,7 @@ from deepmd_lr.fitting.charge import (
     charge_mask,
     check_charge_filter,
     filter_charges,
+    filter_slope,
     project_to_total_charge,
     projection_shift,
     resolve_charge_spin,
@@ -493,9 +494,7 @@ def evaluate_partitioned(
         -- the last is what :func:`_charge_response_force` backpropagates
         through each partition's charge head.
     """
-    charge_filter = _validated(
-        model, pbc, long_range_energy, charge_filter, compute_born
-    )
+    charge_filter = _validated(model, pbc, long_range_energy, charge_filter)
     run = _prepared(
         model,
         coord,
@@ -547,7 +546,12 @@ def evaluate_partitioned(
         # Before the charge-response force, which backpropagates through the
         # same raw charges without retaining the graph.
         result["born_charge"], born_grads = _born_charges_partitioned(
-            run, launched, result["charge"], eps_inf, result["charge_shift"]
+            run,
+            launched,
+            result["charge"],
+            eps_inf,
+            result["charge_shift"],
+            result.get("filter_slope"),
         )
         if run.polarizability is not None:
             result["born_charge"] = result["born_charge"] + screening_factor(
@@ -564,10 +568,9 @@ def evaluate_partitioned(
     return _assembled(result, response, compute_virial, eps_inf, run.merged)
 
 
-def _validated(model, pbc, long_range_energy, charge_filter, compute_born):
-    """The checked charge filter; a term whose boundary is not the system's,
-    a filter with Born charges, and induced dipoles on a term that takes no
-    dipoles are refused."""
+def _validated(model, pbc, long_range_energy, charge_filter):
+    """The checked charge filter; a term whose boundary is not the system's
+    and induced dipoles on a term that takes no dipoles are refused."""
     check_long_range_boundary(model, pbc, long_range_energy)
     term = long_range_energy or getattr(model, "long_range_energy", None)
     if getattr(model, "has_induced", False) and not isinstance(
@@ -578,15 +581,7 @@ def _validated(model, pbc, long_range_energy, charge_filter, compute_born):
             "their field: pass long_range_energy="
             "model.long_range_energy_for(cell, pbc, multipoles=True)"
         )
-    charge_filter = check_charge_filter(charge_filter)
-    if charge_filter is not None and compute_born:
-        # The Born tensor differentiates the raw charges; the filter would
-        # need its own chain through them.
-        raise NotImplementedError(
-            "charge_filter cannot be combined with Born charges (compute_born or "
-            "an efield) yet: the Born tensor is built from the unfiltered charges"
-        )
-    return charge_filter
+    return check_charge_filter(charge_filter)
 
 
 def _halo_hops(model) -> int:
@@ -1036,7 +1031,12 @@ def _csr_views(graph) -> bool:
 
 
 def _born_charges_partitioned(
-    run: _Run, launched: list[_Launched], charge, eps_inf: float, shift=None
+    run: _Run,
+    launched: list[_Launched],
+    charge,
+    eps_inf: float,
+    shift=None,
+    slope=None,
 ) -> tuple[torch.Tensor, list]:
     r"""Born effective charge tensors, assembled across partitions.
 
@@ -1046,7 +1046,9 @@ def _born_charges_partitioned(
     covers in full (one cutoff for DPA4C, one per shell for DPA4), and
     therefore partitions exactly. With a short-contact envelope the local
     charge is ``w (raw + shift)`` at the fixed ``shift`` the projection
-    found, as local as the raw one. Each partition contributes both halves of
+    found, as local as the raw one; with a charge filter it is scaled by
+    each atom's ``slope`` (:func:`~deepmd_lr.fitting.charge.filter_slope`).
+    Each partition contributes both halves of
     the pair sum for every edge it owns::
 
         + 1/2 (r_e (x) g_e)  ->  dst(e)     always owned
@@ -1065,7 +1067,8 @@ def _born_charges_partitioned(
     Returns the screened tensor and, per partition, the unweighted cotangent
     ``d raw / d edge_vec``, which :func:`_charge_response_force` reuses
     instead of a second backward. ``None`` where no capture was used, and
-    with a short-contact envelope, whose own derivative is in the cotangent.
+    with a short-contact envelope or a filter, whose factors are in the
+    cotangent.
     """
     home, dtype = run.home, run.dtype
     born = torch.zeros((run.n_atoms, 3, 3), dtype=dtype, device=home)
@@ -1079,9 +1082,17 @@ def _born_charges_partitioned(
         else shift.to(device=item.raw.device, dtype=item.raw.dtype)
         for item in launched
     ]
+    slopes = [
+        None
+        if slope is None
+        else slope[item.part.views(home, dtype)["owned"]].to(
+            device=item.raw.device, dtype=item.raw.dtype
+        )
+        for item in launched
+    ]
     # Every backward is launched before anything is transferred, as in the
     # forward pass.
-    for item, shift_here in zip(launched, shifts, strict=True):
+    for item, shift_here, slope_here in zip(launched, shifts, slopes, strict=True):
         part, raw, graph, cap = item.part, item.raw, item.graph, item.cap
         with _current_device(raw.device):
             # One VJP per partition: `raw` holds owned atoms only and every
@@ -1094,12 +1105,15 @@ def _born_charges_partitioned(
             if item.envelope is not None:
                 shifted = raw + shift_here
                 local = item.envelope * shifted
+            if slope_here is not None:
+                local = slope_here.reshape(local.shape) * local
             (g,) = torch.autograd.grad(local.sum(), leaf, retain_graph=True)
             # The charge response may reuse this cotangent only where it is
             # `d raw_dst / d edge_vec`, each edge reaching its own
             # destination's charge alone: a one-hop descriptor.
             reusable = None
-            if cap is not None and run.hops == 1 and item.envelope is None:
+            unscaled = item.envelope is None and slope_here is None
+            if cap is not None and run.hops == 1 and unscaled:
                 reusable = g
             vec = graph.edge_vec.detach()
             if (
@@ -1507,6 +1521,11 @@ def _long_range_global(
         .reshape(())
         .detach(),
     }
+    if charge_filter is not None:
+        # Each atom's factor on its charge derivative in the Born tensor.
+        out["filter_slope"] = filter_slope(
+            projected.detach(), total_charge, charge_filter, mask
+        ).reshape(-1)
     if eps is not None:
         out["virial_long_range"] = -grads["eps"].reshape(3, 3).detach()
     if envelope_t is not None:

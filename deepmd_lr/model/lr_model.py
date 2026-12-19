@@ -105,6 +105,7 @@ from deepmd_lr.fitting.charge import (
     charge_mask,
     check_charge_filter,
     filter_charges,
+    filter_slope,
     project_to_total_charge,
     projection_shift,
     resolve_charge_spin,
@@ -1561,11 +1562,6 @@ class LongRangeEnergyModel(EnergyModel):
         charge_filter = self.effective_charge_filter
         if charge_filter is None:
             return lambda charges: charges.projected
-        if self.compute_born:
-            raise NotImplementedError(
-                "charge_filter cannot be combined with Born charges yet: "
-                "the Born tensor is built from the unfiltered charges"
-            )
         total = charge_spin[:, 0] if charge_spin is not None else 0.0
         return lambda charges: filter_charges(
             charges.projected,
@@ -1658,6 +1654,16 @@ class LongRangeEnergyModel(EnergyModel):
             )
         born = None
         if self.compute_born:
+            slope = None
+            if self.effective_charge_filter is not None:
+                # Each atom's charge derivative through the filter, at the
+                # total it restored (`filter_slope`).
+                slope = filter_slope(
+                    charges.projected,
+                    charge_spin[:, 0] if charge_spin is not None else 0.0,
+                    self.effective_charge_filter,
+                    mask,
+                ).reshape(-1)
             # A second, cheaper VJP over the tape the gradient above left
             # alive; one pass covers every edge (`deepmd_lr.born`).
             born = born_charges(
@@ -1671,6 +1677,7 @@ class LongRangeEnergyModel(EnergyModel):
                 dipole=(
                     None if charges.dipole is None else charges.dipole.reshape(-1, 3)
                 ),
+                weight=slope,
             )
         if born is not None and induced is not None:
             # The induced dipoles move with every atom: through the field's

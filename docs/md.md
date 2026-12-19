@@ -66,7 +66,9 @@ ev = build_evaluator("model.ckpt.pt", atoms, charge_filter=(3.5e-3, 1.5e-3))
   `c_t − delta` sits at the top of their range. Too low and thermal
   fluctuations switch bulk atoms on; too high and the interfacial charge goes
   too.
-- **Born charges and fields are refused with it.**
+- **Born charges and fields work with it.** Each atom's charge derivative
+  is scaled by the filter's slope, with the restored total held fixed as the
+  projection's is: an atom switched off moves no charge of its own.
 
 ## Traps
 

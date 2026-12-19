@@ -223,6 +223,7 @@ def born_charges(
     create_graph: bool = False,
     eps_inf: float = 1.0,
     dipole: torch.Tensor | None = None,
+    weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-atom Born effective charge tensors, shape ``(nf, nloc, 3, 3)``.
 
@@ -256,6 +257,11 @@ def born_charges(
         Atomic dipoles on the flat node axis, ``(N, 3)``, attached to
         ``edge_vec``, for a model that has them: their derivative is added
         (:func:`dipole_born_response`).
+    weight
+        ``(N,)``, a factor on each atom's charge derivative, held fixed in
+        the positions and not in the weights: the cotangent of the one
+        backward, so with ``create_graph`` the tensor still follows it. A
+        charge filter's slope (:func:`~deepmd_lr.fitting.charge.filter_slope`).
 
     Returns
     -------
@@ -280,7 +286,11 @@ def born_charges(
     # carries no cross terms; with message passing it is the pair form of
     # the module docstring.
     (g,) = torch.autograd.grad(
-        raw.sum(), edge_vec, create_graph=create_graph, retain_graph=True
+        raw,
+        edge_vec,
+        grad_outputs=torch.ones_like(raw) if weight is None else weight,
+        create_graph=create_graph,
+        retain_graph=True,
     )
     # Defensive, not load-bearing: DPA4C multiplies its cutoff envelope by the
     # mask, so a guard edge already contributes an identically zero gradient.

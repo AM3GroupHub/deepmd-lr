@@ -9,6 +9,10 @@ What is pinned:
 - **Consistency**: with the filter on, the evaluator's forces are minus the
   gradient of its energy (finite differences), on one and on two partitions,
   and the serial model, the evaluator and the ASE calculator agree.
+- **Born charges**: each atom's charge derivative scaled by the filter's
+  slope at a fixed restored total; the serial model, the evaluator on one and
+  two partitions and the ASE calculator agree, the sum rule holds, the field
+  force is ``Z^T E``, and the tensor is differentiable in the weights.
 - **Off means off**, and the combinations it cannot honour are refused.
 """
 
@@ -25,6 +29,7 @@ from deepmd_lr.fitting.charge import (
     charge_filter_weight,
     check_charge_filter,
     filter_charges,
+    filter_slope,
 )
 from deepmd_lr.nvalchemi import DistributedEvaluator
 
@@ -102,6 +107,34 @@ class TestFilter:
         plain = filter_charges(charge, 1.0, (0.2, 0.1))
         weighted = filter_charges(charge, 1.0, (0.2, 0.1), fallback_weight=weight)
         torch.testing.assert_close(weighted, plain, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("total", [0.0, 1.0])
+    def test_the_slope_holds_the_restored_total(self, total):
+        """Each atom's filtered charge against its own, the total the filter
+        restored held fixed; zero where an atom is switched off."""
+        torch.manual_seed(2)
+        q = 0.02 * torch.randn(2, 12, dtype=torch.float64)
+        q = q - q.mean(-1, keepdim=True)
+        q[:, 0] += total  # the frame's charge on one atom, the rest small
+        filt = (0.015, 0.008)
+        filtered = filter_charges(q, total, filt)
+        kept = filtered != 0
+        assert kept.any() and (~kept).any()
+        slope = filter_slope(q, total, filt)
+        y = charge_filter_weight(q, *filt)
+        h = 1e-6
+        for f, i in ((0, 3), (1, 7), (1, 0)):
+            # The restored total's share, the same on every kept atom.
+            share = float(((filtered[f] - y[f] * q[f]) / y[f])[kept[f]][0])
+
+            def own(x, share=share):
+                x = torch.tensor(x, dtype=q.dtype)
+                return float(charge_filter_weight(x, *filt) * (x + share))
+
+            x = float(q[f, i])
+            fd = (own(x + h) - own(x - h)) / (2 * h)
+            assert float(slope[f, i]) == pytest.approx(fd, rel=1e-6, abs=1e-9)
+        assert (slope[~kept] == 0).all()
 
     def test_the_weight_is_c3(self):
         """Value and first three derivatives continuous at both ends of the
@@ -211,30 +244,6 @@ class TestEvaluator:
         # identical evaluations differ in the last bit from run to run.
         assert plain(coord)[0] == pytest.approx(off(coord)[0], abs=1e-9)
 
-    def test_born_and_fields_are_refused(self):
-        model = build()
-        coord, atype, cell = system()
-        with pytest.raises(ValueError, match="Born"):
-            DistributedEvaluator(
-                model,
-                atype,
-                cell,
-                devices=[DEVICE],
-                memory_headroom=None,
-                compute_born=True,
-                charge_filter=(1e-3, 5e-4),
-            )
-        with pytest.raises(ValueError, match="Born"):
-            DistributedEvaluator(
-                model,
-                atype,
-                cell,
-                devices=[DEVICE],
-                memory_headroom=None,
-                efield=[0.1, 0, 0],
-                charge_filter=(1e-3, 5e-4),
-            )
-
     def test_a_model_without_charges_is_refused(self):
         coord, atype, cell = system()
         with pytest.raises(ValueError, match="long_range"):
@@ -271,6 +280,114 @@ def build_trained(filt):
     model = get_model(cfg)
     model.eval()
     return model
+
+
+class TestBorn:
+    """Born charges with the filter on, on a model trained with it."""
+
+    def model(self):
+        coord, atype, cell = system()
+        filt = threshold_for(build(), coord, atype, cell)
+        model = build_trained(filt)
+        model.load_state_dict(build().state_dict())
+        return model, coord, atype, cell
+
+    def test_every_path_gives_the_same_tensor(self):
+        model, coord, atype, cell = self.model()
+        model.compute_born = True
+        t = lambda a: torch.as_tensor(a, device=DEVICE)  # noqa: E731
+        out = model(t(coord)[None].double(), t(atype)[None], box=t(cell)[None].double())
+        serial = out["born_charge"][0].detach().cpu().numpy()
+        q = out["charge"][0].detach().cpu().numpy()
+        assert (q == 0).any() and (q != 0).any()
+        np.testing.assert_allclose(serial.sum(0), q.sum() * np.eye(3), atol=1e-10)
+        for n in (1, 2):
+            ev = DistributedEvaluator(
+                model,
+                atype,
+                cell,
+                devices=[DEVICE] * n,
+                memory_headroom=None,
+                compute_born=True,
+            )
+            ev(coord)
+            np.testing.assert_allclose(
+                np.asarray(ev.results["born_charge"]), serial, atol=1e-9
+            )
+        type_map = list(model.get_type_map())
+        atoms = Atoms(
+            [type_map[i] for i in atype], positions=coord, cell=cell, pbc=True
+        )
+        atoms.calc = LongRangeCalculator(model, efield=[0.0, 0.0, 0.0])
+        atoms.get_forces()
+        np.testing.assert_allclose(atoms.calc.results["born_charge"], serial, atol=1e-9)
+
+    def test_the_filter_changes_it(self):
+        """Not the unfiltered tensor with filtered charges on the diagonal:
+        the switched-off atoms' derivatives are gone too."""
+        model, coord, atype, cell = self.model()
+
+        def born(**kw):
+            ev = DistributedEvaluator(
+                model, atype, cell, devices=[DEVICE], memory_headroom=None,
+                compute_born=True, **kw,
+            )  # fmt: skip
+            ev(coord)
+            return np.asarray(ev.results["born_charge"]), np.asarray(
+                ev.results["charge"]
+            )
+
+        on, q_on = born()
+        off, q_off = born(charge_filter=False)
+        eye = np.eye(3)
+        rest_on = on - q_on[:, None, None] * eye
+        rest_off = off - q_off[:, None, None] * eye
+        assert np.abs(rest_on - rest_off).max() > 1e-3 * np.abs(rest_off).max()
+
+    def test_the_field_force_is_z_e(self):
+        model, coord, atype, cell = self.model()
+        field = np.array([0.05, -0.02, 0.03])
+
+        def run(**kw):
+            ev = DistributedEvaluator(
+                model, atype, cell, devices=[DEVICE] * 2, memory_headroom=None, **kw
+            )
+            _, force = ev(coord)
+            return force.cpu().numpy().copy(), ev.results
+
+        plain, _ = run(compute_born=True)
+        pushed, results = run(efield=field)
+        born = np.asarray(results["born_charge"])
+        expected = plain + np.einsum("iab,a->ib", born, field)
+        np.testing.assert_allclose(pushed, expected, atol=1e-9)
+
+    def test_it_is_differentiable_in_the_weights(self):
+        """What a Born loss on a filtered model needs."""
+        model, coord, atype, cell = self.model()
+        model.compute_born = True
+        model.train()
+        t = lambda a: torch.as_tensor(a, device=DEVICE)  # noqa: E731
+        args = (t(coord)[None].double(), t(atype)[None])
+        box = t(cell)[None].double()
+        born = model(*args, box=box)["born_charge"]
+        probe = torch.randn_like(born)
+        (probe * born).sum().backward()
+        parameter = next(model.charge_fitting.parameters())
+        analytic = float(parameter.grad.reshape(-1)[0])
+        assert analytic != 0.0
+        model.eval()
+
+        def loss(step):
+            with torch.no_grad():
+                parameter.reshape(-1)[0] += step
+            try:
+                return float((probe * model(*args, box=box)["born_charge"]).sum())
+            finally:
+                with torch.no_grad():
+                    parameter.reshape(-1)[0] -= step
+
+        e = 1e-6
+        assert analytic == pytest.approx((loss(e) - loss(-e)) / (2 * e), rel=1e-5)
 
 
 class TestPartOfTheModel:
