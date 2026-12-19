@@ -1898,7 +1898,9 @@ class LongRangeEnergyModel(EnergyModel):
         ``rows`` given, ``(nf, k, 3 nloc)``. Exact: autograd through the
         network and the long-range term by the chain rule of
         :mod:`deepmd_lr.hessian`. Differentiable in the weights in training
-        mode. Refused on a compressed model and with inference kernels on.
+        mode. The inference kernels are off while it is taken, and a
+        compressed model gives the Hessian of the network its tables
+        approximate (:func:`~deepmd_lr.hessian.total_energy`).
         """
         nf, nloc = atype.shape[0], atype.shape[1]
         coord = coord.reshape(nf, nloc, 3)
@@ -1906,7 +1908,9 @@ class LongRangeEnergyModel(EnergyModel):
             box = box.reshape(nf, 3, 3)
             if not bool(box.detach().any()):
                 box = None  # DeePMD-kit's no-cell frame, as in `forward`
-        if self.has_long_range:
+        if self.has_long_range or self._compressed_charge_spin is not None:
+            # As the forward: a compressed model's at the state its tables
+            # hold, and no other.
             charge_spin = resolve_charge_spin(self, charge_spin, nf, coord)
         if rows is None:
             rows = torch.arange(3 * nloc, device=coord.device)

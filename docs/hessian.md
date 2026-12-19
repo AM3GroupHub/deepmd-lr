@@ -1,8 +1,10 @@
 # Hessians
 
 The Hessian of a `dp_lr` model is exact: autograd through the network, and a
-chain rule over the charges through the long-range term. Evaluate it for any
-frame, or train on a few random rows of a teacher's Hessian per step.
+chain rule over the charges (and a multipole head's dipoles and quadrupoles)
+through the long-range term; induced dipoles' energy is plain PyTorch.
+Evaluate it for any frame, or train on a few random rows of a teacher's
+Hessian per step.
 
 ## Evaluating
 
@@ -16,15 +18,19 @@ Rows are atom-major, `3 i + axis`. `box=None` or an all-zero box is a cluster;
 `charge_spin` gives a charged frame.
 
 - **Use float64**, and `use_amp: false` on DPA4.
-- **Use an uncompressed model.** The inference kernels (`DP_CUDA_INFER`,
-  `DP_TRITON_INFER`, `DP_CUTE_INFER`, `DP_AMP_INFER`) have no second
-  derivative and are switched off while a Hessian is computed.
+- **The inference kernels are switched off** while a Hessian is computed
+  (`DP_CUDA_INFER`, `DP_TRITON_INFER`, `DP_CUTE_INFER`, `DP_AMP_INFER`): they
+  have no second derivative.
+- **A compressed model** gives the Hessian of the network its tables
+  approximate, at the charge state they hold: compression keeps the weights,
+  and the Hessian runs on them. It differs from finite differences of the
+  compressed forces by the tables' error.
 - **Not DeePMD-kit's `enable_hessian()`.** It misses the long-range term,
   and is refused on a model with one.
 
-On DPA4C and DPA4, with Ewald, PME and bridged contacts, the Hessian agrees with
-finite differences of the forces to the differences' own error, 1e-7 to 1e-6
-relative (`tests/test_hessian.py`).
+On DPA4C and DPA4, with Ewald, PME and bridged contacts, multipole heads and
+induced dipoles, the Hessian agrees with finite differences of the forces to
+the differences' own error, 1e-7 to 1e-6 relative (`tests/test_hessian.py`).
 
 ## Training on Hessian rows
 
@@ -124,7 +130,6 @@ k = 4 and k = 16 alike. With `model_prob` 0.2 on the pseudo-head, k = 4 at
 
 ## Not supported
 
-- Multipole heads.
 - The chunked isolated kernel, which serves calls above `max_isolated_atoms`
   (default 5000) atoms.
-- Compressed models, partitioned MD and the MD engine.
+- Partitioned MD and the MD engine.
